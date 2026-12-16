@@ -267,7 +267,7 @@ deploy/
     local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게
 ```
 
-- **이미지:** 오버레이는 `llm-gateway:dev` 를 쓴다. OrbStack k8s 는 Mac 의 Docker 이미지 저장소를 그대로 쓰므로 `docker build -t llm-gateway:dev` 후 `kubectl rollout restart` 면 된다(`imagePullPolicy: IfNotPresent`, 레지스트리 없음). 추적 파일을 고치지 않으니 3단계 Argo CD 와 부딪히지 않는다. 3단계에서 CI 가 git 해시 태그로 레지스트리에 올리게 바꾼다. `TODO(verify)` 공유 저장소 동작은 T8 에서 확인.
+- **이미지:** 오버레이는 `llm-gateway:dev` 를 쓴다. OrbStack k8s 는 Mac 의 Docker 이미지 저장소를 그대로 쓰므로 `docker build -t llm-gateway:dev` 후 `kubectl rollout restart` 면 된다(`imagePullPolicy: IfNotPresent`, 레지스트리 없음). 추적 파일을 고치지 않으니 3단계 Argo CD 와 부딪히지 않는다. 3단계에서 CI 가 git 해시 태그로 레지스트리에 올리게 바꾼다. 공유 저장소 동작은 T8 에서 확인했다: `docker build` 한 이미지를 파드가 `Container image "llm-gateway:dev" already present on machine` 로 그대로 쓴다. 단 `USER` 는 숫자(`65532:65532`)여야 한다 — 이름(`nonroot`)이면 `runAsNonRoot` 검증이 `CreateContainerConfigError` 로 실패한다.
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
 - **프로브:** gateway `/readyz`(분배기 동작 중이고 종료 중이 아님. **Redis 상태는 보지 않는다** — Redis 장애 때 모든 게이트웨이가 Endpoints 에서 빠져 연결 거부가 나가는 것보다, 받아서 503 JSON 을 주는 편이 낫다), `/healthz`(프로세스 살아 있음). worker `/healthz`. mock `/healthz`.
 - **종료 순서:**
@@ -281,7 +281,7 @@ deploy/
 
 | 어디 | 포트 | 무엇 |
 | --- | --- | --- |
-| Mac → k8s | **18000** | gateway Service(LoadBalancer). OrbStack 이 localhost 로 열어 준다 (`TODO(verify)` T8) |
+| Mac → k8s | **18000** | gateway Service(LoadBalancer). OrbStack 이 localhost 로 열어 준다 (T8 에서 확인: `curl localhost:18000/readyz` → 200) |
 | Mac (테스트 때만) | **16379** | 통합 테스트용 Redis 컨테이너 (ADR-013) |
 | Mac (port-forward 때만) | 18101–18103 | mock-a/b/c 장애 주입 |
 | Mac (k8s 없이 직접 실행할 때만) | 18001 | worker 지표 |

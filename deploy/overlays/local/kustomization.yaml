@@ -1,0 +1,37 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources:
+  - ../../base
+configMapGenerator:
+  - name: worker-backends
+    files:
+      - backends.json
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  # 모의 서버 지연을 서로 다르게 (mock-a 가 가장 빠름). env 는 이름으로 병합된다(순서와 무관).
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-b}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_LATENCY_MS, value: "300"}
+                  - {name: MOCK_LATENCY_JITTER_MS, value: "80"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-c}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_LATENCY_MS, value: "400"}
+                  - {name: MOCK_LATENCY_JITTER_MS, value: "100"}

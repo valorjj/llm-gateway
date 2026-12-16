@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+docs
+deploy
+scripts
+bin
+*.test
+*.out
+.idea
+.vscode
+.DS_Store

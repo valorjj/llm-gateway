@@ -1,0 +1,14 @@
+# syntax=docker/dockerfile:1
+# 세 바이너리를 이미지 하나에 담는다(ADR-015). Deployment 의 command 로 고른다.
+FROM golang:1.27 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/ ./cmd/gateway ./cmd/worker ./cmd/mockllm
+
+FROM gcr.io/distroless/static:nonroot
+COPY --from=build /out/gateway /out/worker /out/mockllm /
+# 숫자 ID: k8s runAsNonRoot 가 이름("nonroot")은 검증하지 못한다
+USER 65532:65532

@@ -1,0 +1,48 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  labels: {app: worker}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: worker}
+  template:
+    metadata:
+      labels: {app: worker}
+    spec:
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: worker
+          image: llm-gateway:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/worker"]
+          env:
+            - name: POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - {name: REDIS_ADDR, value: "redis:6379"}
+            - {name: LISTEN_ADDR, value: ":8001"}
+            - {name: WORKER_CONCURRENCY, value: "4"}
+            - {name: SHUTDOWN_TIMEOUT, value: "40s"}
+            - name: BACKENDS
+              valueFrom:
+                configMapKeyRef: {name: worker-backends, key: backends.json}
+          ports:
+            - {name: metrics, containerPort: 8001}
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
