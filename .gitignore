@@ -1,0 +1,21 @@
+# 비밀값
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kubeconfig*
+
+# Go
+/bin/
+*.test
+*.out
+coverage.*
+
+# 부하 테스트 원시 결과 (요약만 docs/에 커밋)
+/loadtest/results/
+
+# OS / 에디터
+.DS_Store
+.idea/
+.vscode/

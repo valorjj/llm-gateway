@@ -1,0 +1,318 @@
+# 아키텍처 (1단계)
+
+> 1단계 범위: 게이트웨이 + 워커 + 모의 백엔드를 OrbStack 내장 k8s 에 배포한다. 오토스케일(KEDA)은 2단계, 진짜 vLLM 연결·자동 배포(Argo CD)는 3단계라 여기서는 **자리만** 표시한다. 근거는 괄호 안 ADR 번호. R1 설계 리뷰(2026-12-16)를 반영했다.
+
+## 1. 구성요소
+
+```mermaid
+flowchart LR
+  C[클라이언트<br/>OpenAI SDK · k6] -->|POST /v1/chat/completions| G
+  subgraph k8s["k8s 네임스페이스 llm-gateway (OrbStack 단일 노드)"]
+    G[gateway ×2<br/>수용 제어 · 큐 넣기 · 응답 대기]
+    R[(Redis<br/>Stream 큐 · 슬롯 · 회로 차단 · 응답 List)]
+    W[worker ×2, 파드당 동시 4<br/>2단계: KEDA 가 1~12개로 조절]
+    M1[mock-a 슬롯 16<br/>계층 1]
+    M2[mock-b 슬롯 16<br/>계층 2]
+    M3[mock-c 슬롯 16<br/>계층 2]
+    G <--> R
+    W <--> R
+    W --> M1 & M2 & M3
+  end
+  W -.3단계.-> V[진짜 vLLM<br/>모델 서버 PC]
+```
+
+| 구성요소 | 바이너리 | 하는 일 | 상태 |
+| --- | --- | --- | --- |
+| gateway | `cmd/gateway` | OpenAI 호환 HTTP 입구. 요청 검증 → 수용 제어(대기 한도) → 큐에 넣기 → 자기 파드 응답 List 에서 응답을 받아 돌려준다 | 상태 없음 (진행 중 요청만 메모리) |
+| worker | `cmd/worker` | 백엔드에 여유가 있을 때만 큐에서 작업을 꺼내, 가장 좋은 계층의 슬롯을 얻어 호출한다. 실패하면 다른 백엔드로 폴백, 결과를 응답 List 에 넣는다 | 상태 없음 |
+| mockllm | `cmd/mockllm` | vLLM(OpenAI 호환) 흉내. 지연·동시 한도·실패율을 설정·주입할 수 있다 | 메모리 |
+| Redis | 공식 이미지 | 큐·슬롯·회로 차단·응답의 유일한 공유 상태. 영속성 없음 (ADR-010) | — |
+
+세 바이너리는 이미지 하나에 담고 Deployment 의 `command` 로 고른다 (ADR-015).
+
+### 1.1 용량 관계 (ADR-016)
+
+- **천장 = 백엔드 슬롯 총합** (1단계 48). 워커가 아무리 많아도 동시에 백엔드로 나가는 요청은 이 수를 넘지 않는다 (ADR-008).
+- **처리량 = 워커 파드 수 × `WORKER_CONCURRENCY`(4)** 가 천장보다 작은 동안은 워커 수에 비례한다. 그래서 2단계에서 KEDA 로 워커를 늘리면 처리량이 오른다.
+- **KEDA 최대 파드 수 = 슬롯 총합 ÷ `WORKER_CONCURRENCY`** (= 12). 그 너머는 늘려도 천장에 막히므로 늘리지 않고, 큐가 `MAX_QUEUE` 에 닿으면 429 로 거절한다.
+- 이 관계 덕분에 워커 고루틴 총수 ≤ 슬롯 총합이 유지되어, §3 의 "여유가 있을 때만 읽기"가 대기 요청을 `lag` 에 정확히 남긴다.
+
+## 2. 요청 흐름
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as 클라이언트
+  participant G as gateway (파드 g1)
+  participant R as Redis
+  participant W as worker 고루틴
+  participant B as 백엔드(mock / vLLM)
+  C->>G: POST /v1/chat/completions
+  G->>G: 검증 (JSON · model · stream=false · 크기), 작업 id 생성
+  G->>R: XINFO GROUPS → lag
+  alt lag ≥ MAX_QUEUE
+    G-->>C: 429 + Retry-After
+  end
+  G->>G: 대기자 등록(id) — XADD 보다 먼저
+  G->>R: XADD llmgw:jobs {id, reply_to=g1, deadline, body}
+  W->>R: slots.hasCapacity (Lua, 예약 안 함)
+  W->>R: XREADGROUP COUNT 1 BLOCK 1s
+  Note over W: 하트비트 시작 (읽은 때부터 Done 까지)
+  W->>R: slots.acquire (Lua) → 가장 좋은 계층의 백엔드 b
+  W->>B: POST /v1/chat/completions (시도 타임아웃)
+  alt 성공 또는 4xx(429 제외)
+    B-->>W: 응답
+  else 재시도할 실패 (연결 · 5xx · 429 · 타임아웃)
+    W->>R: breaker.fail(b) (429 는 제외) · slots.release(b)
+    W->>R: slots.acquire (시도한 것·열린 것 제외) → b2
+    W->>B: 재시도 (MAX_ATTEMPTS 까지, 마감 안에서만)
+  end
+  W->>R: LPUSH replies:g1 {id, status, body, backend, attempts} + EXPIRE
+  W->>R: XACK + XDEL · slots.release
+  G->>R: (파드당 1개 루프) BLPOP replies:g1
+  G->>G: id 로 대기자 채널 찾기
+  G-->>C: 200 (+ X-Request-Id · X-LLMGW-Backend · X-LLMGW-Attempts)
+```
+
+### 2.1 클라이언트가 보는 응답 (ADR-005, 006)
+
+| 상황 | 상태 코드 | 본문 `error.type` |
+| --- | --- | --- |
+| 성공 | 200 | 백엔드 본문. `model` 만 `MODEL_NAME` 으로 바꾼다(200 JSON 본문에만) |
+| JSON 오류 · 필수 필드 없음 · `stream: true` | 400 | `invalid_request_error` |
+| `model` 이 `MODEL_NAME` 이 아님 | 404 | `model_not_found` |
+| 본문이 `MAX_BODY_BYTES` 초과 | 413 | `invalid_request_error` |
+| 대기 한도 초과 (수용 제어) | 429 + `Retry-After: 1` | `queue_full` |
+| 백엔드가 4xx(429 제외) | 백엔드 코드 그대로 | 백엔드 본문 그대로 |
+| 모든 시도 실패 · 쓸 백엔드 없음 · 독이 든 메시지 | 502 | `upstream_unavailable` |
+| 마감(`REQUEST_TIMEOUT`) 초과 | 504 | `timeout` |
+| Redis 명령 실패 | 503 | `service_unavailable` |
+
+오류 본문은 OpenAI 형식 `{"error":{"message","type","code"}}` 이다.
+
+### 2.2 요청 id
+
+- **작업 id 는 게이트웨이가 만든다**(16바이트 난수 hex). 대기자 map 의 키이자 큐·응답의 키다.
+- 클라이언트가 보낸 `X-Request-Id` 는 로그와 응답 헤더 에코로만 쓴다(없으면 작업 id 를 쓴다). 남이 같은 값을 보내도 응답이 섞이지 않는다.
+
+## 3. 큐와 워커 루프 (ADR-003, 007, 008)
+
+### 3.1 키와 필드
+
+- Stream `llmgw:jobs`, 소비자 그룹 `llmgw:workers`. 그룹은 `XGROUP CREATE llmgw:jobs llmgw:workers 0 MKSTREAM`(이미 있으면 `BUSYGROUP` 무시). 시작 ID 를 `0` 으로 해 그룹보다 먼저 들어온 작업도 읽는다.
+- 소비자 이름 `{POD_NAME}-{고루틴 번호}`, 회수 담당은 `{POD_NAME}-reclaim`.
+- 작업 필드: `id`, `reply_to`(게이트웨이 파드), `deadline_ms`, `enqueued_ms`, `body`(원 요청 JSON).
+
+### 3.2 처리 고루틴 한 바퀴 (`WORKER_CONCURRENCY` 개가 돈다)
+
+1. **여유 확인 (예약하지 않음):** 후보 = 전체 − 회로 열린 백엔드. Lua `hasCapacity` 로 후보 중 빈 슬롯이 하나라도 있는지 본다. 없으면 백오프(50ms→200ms, 지터) 후 1로.
+2. **읽기:** `XREADGROUP … COUNT 1 BLOCK 1000`. 없으면 1로.
+3. **하트비트 시작:** 별도 고루틴이 `HEARTBEAT_INTERVAL` 마다 Lua `heartbeat` 를 부른다 — `XPENDING` 으로 이 항목의 소유자가 **아직 나인지** 확인하고, 나일 때만 `XCLAIM … 0 id JUSTID` 로 idle 을 0 으로 되돌린다. 소유자가 바뀌었으면(다른 워커가 회수) 작업 ctx 를 취소하고 **응답·ACK 없이 손을 뗀다.** 하트비트는 읽은 때부터 `Done` 까지 돈다(슬롯을 기다리는 백오프 구간 포함).
+4. **마감 확인:** `deadline_ms` 가 지났으면 호출하지 않고 `Done`, `outcome="expired"`. (게이트웨이는 이미 504 를 줬다.) 슬롯이 필요 없어서 포화 중에도 만료 작업은 여유가 생기는 대로 빠르게 치워진다.
+5. **시도 루프 (§5, §6):** 후보 = 전체 − 열린 것 − 이번 요청에서 시도한 것. **후보가 비었으면 바로 502.** 후보가 있는데 슬롯이 없으면 마감 안에서 백오프로 기다린다(마감이 지나면 4 와 같이 버린다).
+6. **마무리:** 응답 `Push` → `Done`(`XACK` + `XDEL`) → 슬롯 `Release` → 하트비트 중지.
+
+"여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 그룹의 `lag` 에 남는다. 이 수가 수용 제어와 2단계 KEDA 의 신호다. 여유 확인과 슬롯 얻기 사이의 짧은 경쟁으로 읽힌 작업이 잠깐 슬롯을 기다릴 수 있지만, 그 수는 워커 고루틴 수로 묶이고 ADR-016 의 용량 관계에서 거의 0 이다.
+
+### 3.3 대기 수 (`lag`)
+
+- 대기 수 = `XINFO GROUPS` 의 `lag`(아직 아무도 읽지 않은 수). Redis 7 이상.
+- `XDEL` 은 이미 전달된 항목에만 하므로 `lag` 계산은 유효하게 유지된다. 그래도 Redis 가 `lag` 를 `nil` 로 주면(트리밍 등으로 계산 불가) **보수적으로 `XLEN`** 을 쓴다. T3 에서 이 동작을 테스트로 고정한다.
+- 수용 제어는 "확인 → `XADD`" 사이에 동시 요청이 몰리면 `MAX_QUEUE` 를 그 수만큼 넘을 수 있다. 상한이 아니라 **"근처로 묶는" 장치**로 받아들인다(Lua 로 원자화하지 않는다, `// yagni:`).
+- 안전망: `XADD … MAXLEN ~ 10000`.
+
+### 3.4 죽은 워커의 작업 회수
+
+- 파드마다 회수 고루틴 1개가 `CLAIM_MIN_IDLE / 3` 마다 여유를 확인하고(§3.2-1), 있으면 `XAUTOCLAIM … min-idle=CLAIM_MIN_IDLE COUNT 1` 로 하트비트가 끊긴 작업 하나를 가져와 §3.2 의 3~6 을 그대로 한다.
+- `XAUTOCLAIM` 이 돌려주는 "이미 삭제된 ID" 목록은 `XACK` 으로 PEL 에서 치운다.
+- 전달 횟수가 `MAX_DELIVERIES`(3)를 넘으면 502 응답을 넣고 `Done`(`outcome="poisoned"`).
+- 처리는 **최소 한 번**이다. 소유권 확인 하트비트로 중복은 드물지만 0 은 아니다. 게이트웨이는 첫 응답만 쓰고 뒤의 것은 orphan 으로 센다.
+
+### 3.5 Redis 재시작
+
+Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯·회로 상태가 모두 사라진다. `XREADGROUP` · `XAUTOCLAIM` 이 `NOGROUP` 오류를 받으면 `EnsureGroup` 을 다시 부르고 계속한다. 진행 중이던 요청은 응답을 못 받고 504 로 끝난다(의도한 한계).
+
+## 4. 응답 전달 (ADR-014)
+
+- 게이트웨이는 `POD_NAME`(downward API)으로 `replies:{POD_NAME}` 를 자기 응답 List 로 쓴다.
+- 파드당 **분배기 루프 하나**가 `BLPOP replies:{POD_NAME} 1` 을 돌며 응답 `id` 로 `map[id]chan Reply`(버퍼 1)의 대기자에게 넘긴다. 대기자가 없으면(타임아웃·클라이언트 끊김·중복) 버리고 orphan 을 센다. 넘길 때 막히지 않는다.
+- 대기자는 **`XADD` 전에 등록**한다(응답이 등록보다 먼저 오는 경쟁 방지). `XADD` 가 실패하면 등록을 풀고 503.
+- 워커는 `LPUSH` 뒤 `EXPIRE replies:{pod} REPLY_TTL`(60초). 죽은 게이트웨이 파드의 List 는 만료로 사라진다.
+- Redis 연결 수는 요청 수와 무관하게 파드당 (분배기 1 + 명령용 풀)로 고정된다.
+
+## 5. 나눠 보내기 — 전역 슬롯 (ADR-008)
+
+- 백엔드마다 Sorted Set `llmgw:slots:{backend}`. 멤버는 임대 토큰(`slots` 패키지가 만드는 난수), 점수는 만료 시각(ms, Redis `TIME` 기준이라 파드 시계와 무관).
+- **`hasCapacity` (Lua, 예약 없음):** 후보마다 만료 임대를 지우고 `ZCARD < limit` 인 것이 하나라도 있으면 참.
+- **`acquire` (Lua, 원자적):** 후보와 각자의 계층·한도를 받는다. 만료 임대를 지우고, **가장 낮은 계층 번호 안에서 빈 슬롯(`limit − ZCARD`)이 가장 많은** 백엔드에 `ZADD token now+SLOT_LEASE`. 동점이면 인자 순서. 없으면 `nil`.
+- **`release`:** `ZREM`.
+- 슬롯은 **작업을 읽은 뒤에** 얻으므로 쉬는 고루틴은 슬롯을 쥐지 않는다. 그래서 계층 우선이 지켜지고(낮은 부하에선 계층 1만 쓰임), 폴백하는 고루틴이 쉬는 고루틴 때문에 굶지 않는다.
+- `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5초(파생값, 설정 아님). 슬롯은 시도 하나 동안만 쥐므로 갱신하지 않는다(`// yagni:`). 워커가 죽어도 임대가 만료되면 풀린다.
+- 백오프 상한 200ms 는 포화 때 슬롯이 풀리고 다시 쓰일 때까지 최대 200ms 의 빈틈을 만든다. 반납 알림(Pub/Sub)은 2단계 숫자를 보고 정한다(`// yagni:`).
+
+## 6. 폴백과 회로 차단 (ADR-009)
+
+- **결과 분류:**
+
+  | 백엔드 결과 | 처리 | 회로 차단 |
+  | --- | --- | --- |
+  | 2xx | 응답 | `Success` |
+  | 4xx (429 제외) | 재시도 없이 그대로 응답 | `Success` (백엔드는 살아 있다) |
+  | 429 | 다른 백엔드로 재시도 | 세지 않음 ("바쁨"이지 "고장"이 아님) |
+  | 5xx · 연결 오류 · 시도 타임아웃 | 다른 백엔드로 재시도 | `Fail` |
+
+- **시도 한도:** 요청당 `MAX_ATTEMPTS`(3), 그리고 `deadline_ms` 안에서만. 시도 타임아웃 = min(`ATTEMPT_TIMEOUT`, 남은 마감).
+- **다음 후보:** 시도한 백엔드를 빼고 `acquire` 를 다시 한다. 같은 계층에 남은 백엔드가 있으면 거기로, 없으면 다음 계층으로.
+- **회로 차단 (Redis 공유):**
+  - `llmgw:cb:fail:{backend}` = 연속 실패 수. `INCR` 하면서 `EXPIRE BREAKER_WINDOW`(60초)를 건다. 오래전 실패가 쌓여 있다가 한 번의 실패로 열리는 일을 막는다. `Success` 면 `DEL`.
+  - 연속 실패가 `BREAKER_FAILURES`(5)에 닿으면 `SET llmgw:cb:open:{backend} 1 PX BREAKER_OPEN`(10초) 하고 카운터를 지운다.
+  - 열려 있는 동안 후보에서 빠진다. 만료되면 다시 후보가 된다(반열림 시험 호출 없음, 다시 실패하면 곧 다시 열림, `// yagni:`).
+- 스트리밍(3단계 이후)의 제약: 첫 조각을 보낸 뒤에는 폴백할 수 없다 (ADR-006).
+
+## 7. 모의 백엔드 `mockllm`
+
+- `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`, `GET /metrics`, `PUT /admin/fault`.
+- 응답은 결정적이다: 마지막 user 메시지로 만든 고정 문장, `usage` 토큰 수는 공백 단위 근사, `max_tokens` 를 지킨다.
+- 지연 = `MOCK_LATENCY_MS` + 균등 지터(`MOCK_LATENCY_JITTER_MS`, `MOCK_SEED` 로 재현) + `MOCK_PER_TOKEN_MS` × 출력 토큰. 요청 ctx 가 끊기면 바로 멈춘다.
+- 동시 처리가 `MOCK_MAX_CONCURRENCY` 를 넘으면 바로 429. 확률 `MOCK_FAIL_RATE` 로 500.
+- `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. Service 를 클러스터 밖에 열지 않는다. 이미지가 distroless(셸·curl 없음)라 클러스터에서는 `kubectl port-forward` 로 부른다.
+
+## 8. 설정 (환경변수, 시작할 때 한 번 검증)
+
+| 바이너리 | 변수 | 기본값 | 뜻 |
+| --- | --- | --- | --- |
+| 공통 | `REDIS_ADDR` | (필수) | `host:port` |
+| 공통 | `POD_NAME` | 호스트 이름 | 소비자 이름 · 응답 List 이름 |
+| 공통 | `LOG_LEVEL` | `info` | slog 수준 |
+| gateway | `LISTEN_ADDR` | `:8000` | |
+| gateway | `MODEL_NAME` | `llmgw-default` | 클라이언트가 보는 모델 이름 |
+| gateway | `MAX_QUEUE` | `200` | lag 가 이 값 이상이면 429 |
+| gateway | `REQUEST_TIMEOUT` | `60s` | 요청 마감 |
+| gateway | `MAX_BODY_BYTES` | `1048576` | |
+| gateway | `SHUTDOWN_DELAY` | `5s` | SIGTERM 뒤 readiness 를 내리고 새 요청을 받으며 기다리는 시간 |
+| worker | `LISTEN_ADDR` | `:8001` | `/metrics` · `/healthz` 만 |
+| worker | `BACKENDS` | (필수) | JSON 배열, 아래 |
+| worker | `WORKER_CONCURRENCY` | `4` | 파드당 처리 고루틴 수 (ADR-016) |
+| worker | `ATTEMPT_TIMEOUT` | `30s` | 시도 하나의 상한 |
+| worker | `MAX_ATTEMPTS` | `3` | |
+| worker | `BREAKER_FAILURES` / `BREAKER_OPEN` / `BREAKER_WINDOW` | `5` / `10s` / `60s` | |
+| worker | `HEARTBEAT_INTERVAL` / `CLAIM_MIN_IDLE` | `5s` / `15s` | 검증: `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` |
+| worker | `MAX_DELIVERIES` / `REPLY_TTL` | `3` / `60s` | |
+| worker | `SHUTDOWN_TIMEOUT` | `40s` | 종료 때 진행 중 작업을 기다리는 상한. 넘으면 손을 떼고 회수에 맡긴다 |
+| mockllm | `LISTEN_ADDR` · `MOCK_MODEL` · `MOCK_LATENCY_MS` · `MOCK_LATENCY_JITTER_MS` · `MOCK_PER_TOKEN_MS` · `MOCK_MAX_CONCURRENCY` · `MOCK_FAIL_RATE` · `MOCK_SEED` | `:8000` · `mock-model` · `200` · `50` · `5` · `16` · `0` · `1` | |
+
+**시간 값의 관계** (서로 어긋나면 시작할 때 오류로 종료):
+
+- `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5s > 시도 하나의 최대 길이.
+- `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` (하트비트를 두 번 놓쳐도 회수되지 않는다).
+- 워커 `terminationGracePeriodSeconds`(45) > `SHUTDOWN_TIMEOUT`(40).
+- 게이트웨이 `terminationGracePeriodSeconds`(70) > `SHUTDOWN_DELAY`(5) + `REQUEST_TIMEOUT`(60).
+- `REPLY_TTL`(60) ≥ `REQUEST_TIMEOUT` 은 필요 없다(응답 List 는 계속 비워지고, TTL 은 죽은 파드의 List 를 치우는 용도다).
+
+`BACKENDS` 예 (ConfigMap, 1단계 local 오버레이):
+
+```json
+[
+  {"name": "mock-a", "url": "http://mock-a:8000", "model": "mock-model", "tier": 1, "max_concurrency": 16},
+  {"name": "mock-b", "url": "http://mock-b:8000", "model": "mock-model", "tier": 2, "max_concurrency": 16},
+  {"name": "mock-c", "url": "http://mock-c:8000", "model": "mock-model", "tier": 2, "max_concurrency": 16}
+]
+```
+
+- 필드: `name`(필수, 유일, `[a-z0-9-]+`) · `url` 또는 `url_env`(둘 중 정확히 하나) · `model`(필수) · `tier`(≥1) · `max_concurrency`(≥1).
+- 백엔드의 `max_concurrency` 는 그 서버의 `MOCK_MAX_CONCURRENCY` 이하로 둔다(같으면 429 가 나지 않는다).
+- 워커는 백엔드로 보낼 때 요청의 `model` 을 그 백엔드의 `model` 로 바꾼다.
+- 3단계의 진짜 vLLM 은 `"url_env": "VLLM_URL"` 로 주소를 Secret 에서 온 환경변수로 받는다(주소를 ConfigMap·저장소에 쓰지 않는다).
+
+## 9. 지표 (ADR-012, 접두사 `llmgw_`)
+
+| 이름 | 종류 · 라벨 | 어디서 |
+| --- | --- | --- |
+| `llmgw_gateway_requests_total` | counter · `code` | gateway |
+| `llmgw_gateway_request_duration_seconds` | histogram · `code` | gateway |
+| `llmgw_gateway_queue_rejected_total` | counter | gateway |
+| `llmgw_gateway_inflight` | gauge | gateway |
+| `llmgw_gateway_orphan_replies_total` | counter | gateway |
+| `llmgw_worker_jobs_total` | counter · `outcome`(ok · upstream_error · client_error · no_backend · expired · poisoned · abandoned) | worker |
+| `llmgw_worker_queue_wait_seconds` | histogram (넣음 → 읽음) | worker |
+| `llmgw_worker_capacity_waits_total` | counter (여유 확인에서 막힌 횟수) | worker |
+| `llmgw_worker_backend_requests_total` | counter · `backend` · `result`(ok · client_error · busy · error · timeout) | worker |
+| `llmgw_worker_backend_duration_seconds` | histogram · `backend` | worker |
+| `llmgw_worker_fallbacks_total` | counter · `from` · `to` | worker |
+| `llmgw_worker_breaker_opened_total` | counter · `backend` | worker |
+| `llmgw_worker_reclaimed_total` | counter | worker |
+| `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code` / gauge | mockllm |
+
+지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 2단계. 1단계는 `/metrics` 가 나오고 값이 맞는지까지만 본다.
+
+## 10. k8s 리소스 (ADR-010)
+
+```
+deploy/
+  base/                     # 네임스페이스 llm-gateway
+    kustomization.yaml
+    namespace.yaml
+    redis.yaml              # Deployment(1) + Service redis:6379
+    gateway.yaml            # Deployment(2) + Service(LoadBalancer 18000→8000)
+    worker.yaml             # Deployment(2), BACKENDS 는 ConfigMap 에서
+    mock.yaml               # mock-a/b/c Deployment(각 1) + Service
+  overlays/
+    local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게
+```
+
+- **이미지:** 오버레이는 `llm-gateway:dev` 를 쓴다. OrbStack k8s 는 Mac 의 Docker 이미지 저장소를 그대로 쓰므로 `docker build -t llm-gateway:dev` 후 `kubectl rollout restart` 면 된다(`imagePullPolicy: IfNotPresent`, 레지스트리 없음). 추적 파일을 고치지 않으니 3단계 Argo CD 와 부딪히지 않는다. 3단계에서 CI 가 git 해시 태그로 레지스트리에 올리게 바꾼다. `TODO(verify)` 공유 저장소 동작은 T8 에서 확인.
+- **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
+- **프로브:** gateway `/readyz`(분배기 동작 중이고 종료 중이 아님. **Redis 상태는 보지 않는다** — Redis 장애 때 모든 게이트웨이가 Endpoints 에서 빠져 연결 거부가 나가는 것보다, 받아서 503 JSON 을 주는 편이 낫다), `/healthz`(프로세스 살아 있음). worker `/healthz`. mock `/healthz`.
+- **종료 순서:**
+  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 마감까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 70`.
+  - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
+- **자원 (작게, 규칙 9):** requests / limits — gateway·worker 50m·64Mi / 500m·128Mi, mock 20m·32Mi / 200m·64Mi, redis 50m·64Mi / 500m·192Mi. 1단계에 떠 있는 파드는 8개.
+- **보안 기본:** 비루트, `readOnlyRootFilesystem: true`, distroless.
+- **2단계 자리:** worker 에 KEDA `ScaledObject`(redis-streams, `lagCount`, `maxReplicaCount: 12` = ADR-016). gateway 확장 기준은 2단계 ADR 로 정한다.
+
+## 11. 포트 (이 표가 단일 기준)
+
+| 어디 | 포트 | 무엇 |
+| --- | --- | --- |
+| Mac → k8s | **18000** | gateway Service(LoadBalancer). OrbStack 이 localhost 로 열어 준다 (`TODO(verify)` T8) |
+| Mac (테스트 때만) | **16379** | 통합 테스트용 Redis 컨테이너 (ADR-013) |
+| Mac (port-forward 때만) | 18101–18103 | mock-a/b/c 장애 주입 |
+| Mac (k8s 없이 직접 실행할 때만) | 18001 | worker 지표 |
+| 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker 지표 / redis |
+
+쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
+
+## 12. 코드 구조
+
+```
+cmd/gateway  cmd/worker  cmd/mockllm      # main: 설정 읽기 → 조립 → 실행 → 신호로 종료
+internal/config     # 환경변수 읽기·검증 도우미
+internal/openai     # 요청·응답·오류 타입, 검증, 오류 JSON 쓰기
+internal/redistest  # 테스트 도우미: TEST_REDIS_ADDR 연결, 없으면 Skip, 테스트별 키 접두사, Eventually
+internal/queue      # Stream: 그룹 · 넣기 · 읽기 · Done · 하트비트(소유권 확인) · 회수 · lag
+internal/reply      # 응답 List: 넣기(워커) · 분배기(게이트웨이)
+internal/slots      # 전역 슬롯 Lua: hasCapacity · acquire · release
+internal/breaker    # 회로 차단: Fail · Success · Open
+internal/backend    # BACKENDS 파싱·검증, 백엔드 HTTP 호출, 결과 분류
+internal/worker     # 처리 루프 · 회수 루프 · 종료
+internal/gateway    # HTTP 핸들러 · 수용 제어 · 대기 · 종료
+internal/mockllm    # 모의 서버 핸들러 · 장애 주입
+internal/e2e        # 프로세스 안 끝-끝 테스트 (진짜 Redis 필요)
+```
+
+의존 방향: `cmd → gateway·worker·mockllm → queue·reply·slots·breaker·backend → openai·config`. 아래 층은 위 층을 import 하지 않는다. 모든 Redis 키 이름은 접두사(`llmgw:` 기본, 테스트는 임의 값)를 받아 만든다.
+
+## 13. CPU 기준 HPA 가 맞지 않는 이유 (ADR-190-3, 2단계에서 숫자로 보강)
+
+LLM 요청 처리 시간의 대부분은 백엔드(GPU) 응답을 **기다리는** 시간이다. 워커와 게이트웨이는 그동안 소켓만 붙잡고 CPU 를 거의 쓰지 않는다. 그래서 요청이 큐에 수백 개 쌓여도 워커 CPU 는 낮게 유지되어, CPU 기준 HPA 는 늘어나야 할 때 늘어나지 않는다. 실제로 부족한 것은 "백엔드 슬롯을 채울 워커"이고(ADR-016), 그 부족은 **큐의 lag** 로 바로 보인다. 그래서 스케일 기준은 lag 다(KEDA redis-streams). 2단계에서 같은 부하에 대해 CPU 사용률과 lag 를 나란히 그려 이 주장을 숫자로 보인다.
+
+## 14. 알고 받아들인 한계
+
+| 한계 | 왜 받아들이나 |
+| --- | --- |
+| 처리는 최소 한 번(드물게 같은 요청을 두 번 호출) | 소유권 확인 하트비트로 드물게 만들었고, 게이트웨이가 첫 응답만 쓴다 |
+| 수용 제어가 동시 요청 수만큼 `MAX_QUEUE` 를 넘을 수 있다 | 상한이 아니라 근처로 묶는 장치. 원자화는 비용 대비 이득이 작다 |
+| 포화 때 만료 작업이 여유가 생길 때까지 `lag` 에 남는다 | 여유가 생기면 슬롯 없이 바로 치워진다. 2단계 부하에서 영향을 숫자로 확인한다 |
+| 슬롯 반납 후 최대 200ms 빈틈 | 반납 알림은 2단계 숫자를 보고 정한다 |
+| Redis 재시작 시 진행 중 요청은 504 | 영속성 없음(ADR-010). 그룹은 자동 복구 |
+| 게이트웨이 파드가 죽으면 그 파드의 대기 요청은 사라진다 | 클라이언트 연결도 같이 끊긴다(ADR-014) |
