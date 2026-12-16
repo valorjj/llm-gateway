@@ -2,6 +2,16 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — T2 · T3 · T4 병렬 구현
+- **한 일:** 서브 세션 셋을 병렬로 돌림(파일 겹침 없음, 테스트 Redis 하나를 키 접두사로 나눠 씀).
+  - T2 `internal/mockllm` · `cmd/mockllm`: 모의 vLLM(결정적 응답, 지연·429·500, `/admin/fault` 부분 갱신, 끊김은 499).
+  - T3 `internal/queue` · `internal/reply`: Stream 큐(NOGROUP 복구, 소유권 확인 하트비트, XAUTOCLAIM 회수, lag→XLEN 대체), 파드별 응답 List 분배기.
+  - T4 `internal/slots` · `internal/breaker`: Lua 전역 슬롯(계층 우선·빈 슬롯 많은 쪽·Redis TIME 임대), 공유 회로 차단(window TTL).
+- **메인 리뷰에서 고친 것(T3):** 해석 못 하는 항목이 PEL 에 영원히 남던 문제 → ACK+DEL 후 `ErrBadEntry`(회귀 테스트 추가). 분배기 `Ready()` 가 Redis 오류로 false 가 되던 것 → 루프가 도는지만 보도록(설계 §10 과 일치).
+- **확인된 Redis 동작(설계 문서 반영):** 읽지 않은 항목 XDEL → lag nil(go-redis -1), XTRIM 으로는 nil 안 됨. XAUTOCLAIM 은 삭제 ID 를 스스로 치우고 전달 횟수는 안 돌려줌. go-redis BLPOP 은 ctx 취소에도 1초 블록을 마저 기다림.
+- **검증 결과(메인 재실행, 진짜 Redis 7):** slots·breaker `-race -count=20` ok(경쟁 50→정확히 5), queue·reply `-race -count=3` ok, mockllm `-race -count=5` ok, 바이너리로 정상 응답·fault 후 500·지표 값 확인. 전체 `go vet ./...` · `go test -race ./...` 통과.
+- **다음 할 일:** T5(워커) · T6(게이트웨이) 병렬.
+
 ## 2026-12-16 — T1 모듈 골격 · 공통 패키지
 - **한 일:** Go 1.27.5 설치. T1 서브 세션(Sonnet)이 `go.mod`(go-redis v9.24.1 · client_golang v1.25.0), 세 바이너리 뼈대(설정 검증 · `/healthz` · `/metrics` · SIGTERM 종료), `internal/{config,openai,redistest}`, `scripts/test-redis.sh`, `.env.example` 을 만듦.
 - **명세와 다른 점(메인 승인):** `redistest/deps_test.go` 로 `prometheus/testutil` 의 간접 의존성을 미리 고정(뒤 태스크가 `go.mod` 를 안 건드리게), `max_tokens ≤ 0` 도 400, `content` 는 문자열만(`// yagni:`), `config.Loader` 에 `NewLoaderFunc` · `Errorf` 추가.

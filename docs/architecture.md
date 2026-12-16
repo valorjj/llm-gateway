@@ -117,14 +117,15 @@ sequenceDiagram
 ### 3.3 대기 수 (`lag`)
 
 - 대기 수 = `XINFO GROUPS` 의 `lag`(아직 아무도 읽지 않은 수). Redis 7 이상.
-- `XDEL` 은 이미 전달된 항목에만 하므로 `lag` 계산은 유효하게 유지된다. 그래도 Redis 가 `lag` 를 `nil` 로 주면(트리밍 등으로 계산 불가) **보수적으로 `XLEN`** 을 쓴다. T3 에서 이 동작을 테스트로 고정한다.
+- `XDEL` 은 이미 전달된 항목에만 하므로 `lag` 계산은 유효하게 유지된다(T3 테스트로 확인). **읽지 않은 항목을 `XDEL` 하면 Redis 는 `lag` 를 `nil` 로 주고, go-redis v9 는 이를 `-1` 로 돌려준다.** 그때는 보수적으로 `XLEN` 을 쓴다. `XTRIM MAXLEN` 으로 읽지 않은 항목을 잘랐을 때는 `lag` 가 `nil` 이 되지 않았다(Redis 7, T3 확인).
 - 수용 제어는 "확인 → `XADD`" 사이에 동시 요청이 몰리면 `MAX_QUEUE` 를 그 수만큼 넘을 수 있다. 상한이 아니라 **"근처로 묶는" 장치**로 받아들인다(Lua 로 원자화하지 않는다, `// yagni:`).
 - 안전망: `XADD … MAXLEN ~ 10000`.
 
 ### 3.4 죽은 워커의 작업 회수
 
 - 파드마다 회수 고루틴 1개가 `CLAIM_MIN_IDLE / 3` 마다 여유를 확인하고(§3.2-1), 있으면 `XAUTOCLAIM … min-idle=CLAIM_MIN_IDLE COUNT 1` 로 하트비트가 끊긴 작업 하나를 가져와 §3.2 의 3~6 을 그대로 한다.
-- `XAUTOCLAIM` 이 돌려주는 "이미 삭제된 ID" 목록은 `XACK` 으로 PEL 에서 치운다.
+- `XAUTOCLAIM` 은 이미 삭제된 ID 를 PEL 에서 스스로 치우고 목록으로 돌려준다(Redis 7). 안전을 위해 그 목록에 `XACK` 을 한 번 더 한다. `XAUTOCLAIM` 응답에는 전달 횟수가 없어서 `XPENDING` 으로 다시 읽는다.
+- 작업 필드를 해석할 수 없는 항목은 `XACK` + `XDEL` 로 버리고 `ErrBadEntry` 를 낸다(PEL 에 남아 회수 루프를 계속 막지 않게).
 - 전달 횟수가 `MAX_DELIVERIES`(3)를 넘으면 502 응답을 넣고 `Done`(`outcome="poisoned"`).
 - 처리는 **최소 한 번**이다. 소유권 확인 하트비트로 중복은 드물지만 0 은 아니다. 게이트웨이는 첫 응답만 쓰고 뒤의 것은 orphan 으로 센다.
 
@@ -135,7 +136,8 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 ## 4. 응답 전달 (ADR-014)
 
 - 게이트웨이는 `POD_NAME`(downward API)으로 `replies:{POD_NAME}` 를 자기 응답 List 로 쓴다.
-- 파드당 **분배기 루프 하나**가 `BLPOP replies:{POD_NAME} 1` 을 돌며 응답 `id` 로 `map[id]chan Reply`(버퍼 1)의 대기자에게 넘긴다. 대기자가 없으면(타임아웃·클라이언트 끊김·중복) 버리고 orphan 을 센다. 넘길 때 막히지 않는다.
+- 파드당 **분배기 루프 하나**가 `BLPOP replies:{POD_NAME} 1` 을 돌며(go-redis 의 `BLPOP` 은 ctx 를 취소해도 진행 중인 1초 블록이 끝나야 돌아오므로, 종료는 최대 약 1초 늦다) 응답 `id` 로 `map[id]chan Reply`(버퍼 1)의 대기자에게 넘긴다. 대기자가 없으면(타임아웃·클라이언트 끊김·중복) 버리고 orphan 을 센다. 넘길 때 막히지 않는다.
+- 분배기의 `Ready()` 는 **루프가 도는지만** 본다. Redis 오류로 바뀌지 않는다(§10 readiness 와 같은 이유).
 - 대기자는 **`XADD` 전에 등록**한다(응답이 등록보다 먼저 오는 경쟁 방지). `XADD` 가 실패하면 등록을 풀고 503.
 - 워커는 `LPUSH` 뒤 `EXPIRE replies:{pod} REPLY_TTL`(60초). 죽은 게이트웨이 파드의 List 는 만료로 사라진다.
 - Redis 연결 수는 요청 수와 무관하게 파드당 (분배기 1 + 명령용 풀)로 고정된다.
@@ -175,7 +177,8 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 - 응답은 결정적이다: 마지막 user 메시지로 만든 고정 문장, `usage` 토큰 수는 공백 단위 근사, `max_tokens` 를 지킨다.
 - 지연 = `MOCK_LATENCY_MS` + 균등 지터(`MOCK_LATENCY_JITTER_MS`, `MOCK_SEED` 로 재현) + `MOCK_PER_TOKEN_MS` × 출력 토큰. 요청 ctx 가 끊기면 바로 멈춘다.
 - 동시 처리가 `MOCK_MAX_CONCURRENCY` 를 넘으면 바로 429. 확률 `MOCK_FAIL_RATE` 로 500.
-- `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. Service 를 클러스터 밖에 열지 않는다. 이미지가 distroless(셸·curl 없음)라 클러스터에서는 `kubectl port-forward` 로 부른다.
+- `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. 준 필드만 바뀌고(부분 갱신), `latency_ms` 는 기본 지연만 바꾼다(지터·토큰당은 그대로). 응답은 현재 값. 모르는 필드·범위 밖 값은 400.
+- 처리 순서: 400/404 검증 → 동시 한도 429 → 실패 확률 500(지연 없이 즉시) → 지연 → 200. 클라이언트가 지연 중 끊으면 아무것도 쓰지 않고 `code="499"` 로 센다. Service 를 클러스터 밖에 열지 않는다. 이미지가 distroless(셸·curl 없음)라 클러스터에서는 `kubectl port-forward` 로 부른다.
 
 ## 8. 설정 (환경변수, 시작할 때 한 번 검증)
 
@@ -241,7 +244,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_fallbacks_total` | counter · `from` · `to` | worker |
 | `llmgw_worker_breaker_opened_total` | counter · `backend` | worker |
 | `llmgw_worker_reclaimed_total` | counter | worker |
-| `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code` / gauge | mockllm |
+| `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge | mockllm |
 
 지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 2단계. 1단계는 `/metrics` 가 나오고 값이 맞는지까지만 본다.
 
