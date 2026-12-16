@@ -2,6 +2,14 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — T8 컨테이너 · k8s 배포 (1단계 구현 끝)
+- **한 일:** `Dockerfile`(distroless static, 세 바이너리, `USER 65532:65532`), `.dockerignore`, `deploy/base`(namespace · redis · gateway · worker · mock-a/b/c) + `deploy/overlays/local`(BACKENDS ConfigMap, 모의 서버 지연 a 200 · b 300 · c 400ms), `scripts/deploy-local.sh`. OrbStack 내장 k8s(v1.36.5) 를 켜고 배포해 둠.
+- **메인 리뷰에서 바로잡은 것:** 오버레이가 env 를 위치(인덱스)로 덮어써서 base 순서가 바뀌면 다른 값을 조용히 덮어쓸 수 있었음 → 이름으로 병합하는 strategic merge 패치로.
+- **확인된 사실:** OrbStack 은 `docker build` 이미지를 레지스트리 없이 바로 씀(`already present on machine`). LoadBalancer 가 `localhost:18000` 으로 열림. `runAsNonRoot` 는 이름 `USER` 를 검증하지 못해 숫자 ID 필요.
+- **검증 결과(메인 재실행):** 파드 8개 Ready · 재시작 0. 순차 10 · 동시 60 요청 전부 200, 전부 mock-a — 워커 2 × 4 = 동시 8 이라 mock-a 슬롯 16 이 차지 않음(ADR-016 대로, 넘침은 2단계 워커 확장에서). gateway 파드 삭제 중 30개 전부 200, 처리 중 worker 파드 삭제 중 40개 전부 200(종료 뒤 consumers 10 · pending 0 · lag 0). Redis `maxmemory` 134217728. 이미지 52.7MB, 파드 메모리 2~8MiB(`docker stats`, Metrics API 없음).
+- **남은 것:** 빌드 캐시 1.89GB(다른 프로젝트 몫과 섞여 정리 안 함).
+- **다음 할 일:** V1 클러스터 시나리오 검증(장애 주입 · 폴백 · 회로 · 수용 제어를 k8s 에서) → 1단계 마감.
+
 ## 2026-12-16 — T7 프로세스 안 끝-끝 테스트
 - **한 일:** `internal/e2e/e2e_test.go` — gateway 1 + worker 2 + 실제 mockllm 핸들러 3(httptest) + 진짜 Redis 를 한 프로세스에서 조립. 부품 버그 없음.
 - **시나리오와 결과(메인 재실행 `-race -count=3`, 매번 통과):**
