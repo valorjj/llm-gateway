@@ -2,6 +2,13 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — T5 · T6 병렬 구현
+- **한 일:** T5 `internal/backend` · `internal/worker` · `cmd/worker`(처리 루프 · 폴백 · 회로 차단 연동 · 회수 · 우아한 종료), T6 `internal/gateway` · `cmd/gateway`(OpenAI 호환 입구 · 수용 제어 · 대기 · 종료 순서). 기존 패키지 API 부족 없음.
+- **메인 리뷰에서 바로잡은 것:** 게이트웨이 종료 최대 시간(5 + 65 = 70초)이 grace 70초와 같아 SIGKILL 과 겹칠 수 있음 → 설계·T8 명세의 grace 를 75초로. 로컬 실행 때 `POD_NAME` 기본값(기기 이름)이 로그에 남으니 지정하도록 문서화.
+- **확인된 동작(설계 반영):** 이미 `XREADGROUP BLOCK` 에 들어간 고루틴은 슬롯이 차도 작업을 가져감 → 파드당 최대 `WORKER_CONCURRENCY` 개가 pending 에서 대기 가능(ADR-016 관계에서 무해, 2단계에서 측정). 모든 회로가 열리면 바로 읽어 즉시 502. 빈 오류 본문은 게이트웨이가 OpenAI 형식으로 채움.
+- **검증 결과(메인 재실행, 진짜 Redis 7):** `go vet ./...` · `gofmt` 깨끗, `go mod tidy` 변화 없음, `go test -race ./...` 전부 ok(worker 28.8s, gateway 16.6s). **세 바이너리 끝-끝 연기 시험:** mockllm(18101) + worker + gateway(18000) → 요청 1개 200(`X-LLMGW-Backend: mock-a`, `model` 공개 이름으로 바뀜), 동시 20개 전부 200, SIGTERM 으로 셋 다 정상 종료, 로그 ERROR 0건.
+- **다음 할 일:** T7 프로세스 안 끝-끝 테스트.
+
 ## 2026-12-16 — T2 · T3 · T4 병렬 구현
 - **한 일:** 서브 세션 셋을 병렬로 돌림(파일 겹침 없음, 테스트 Redis 하나를 키 접두사로 나눠 씀).
   - T2 `internal/mockllm` · `cmd/mockllm`: 모의 vLLM(결정적 응답, 지연·429·500, `/admin/fault` 부분 갱신, 끊김은 499).

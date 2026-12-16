@@ -85,6 +85,8 @@ sequenceDiagram
 | 대기 한도 초과 (수용 제어) | 429 + `Retry-After: 1` | `queue_full` |
 | 백엔드가 4xx(429 제외) | 백엔드 코드 그대로 | 백엔드 본문 그대로 |
 | 모든 시도 실패 · 쓸 백엔드 없음 · 독이 든 메시지 | 502 | `upstream_unavailable` |
+| 작업 본문이 JSON 객체가 아님(워커가 판단) | 400 | `invalid_request_error` |
+| 워커 응답이 4xx/5xx 인데 본문이 비어 있음 | 그 코드 그대로 | 4xx `invalid_request_error` · 5xx `upstream_unavailable` (게이트웨이가 만듦) |
 | 마감(`REQUEST_TIMEOUT`) 초과 | 504 | `timeout` |
 | Redis 명령 실패 | 503 | `service_unavailable` |
 
@@ -105,14 +107,16 @@ sequenceDiagram
 
 ### 3.2 처리 고루틴 한 바퀴 (`WORKER_CONCURRENCY` 개가 돈다)
 
-1. **여유 확인 (예약하지 않음):** 후보 = 전체 − 회로 열린 백엔드. Lua `hasCapacity` 로 후보 중 빈 슬롯이 하나라도 있는지 본다. 없으면 백오프(50ms→200ms, 지터) 후 1로.
+1. **여유 확인 (예약하지 않음):** 후보 = 전체 − 회로 열린 백엔드. Lua `hasCapacity` 로 후보 중 빈 슬롯이 하나라도 있는지 본다. 없으면 백오프(50ms→200ms, 지터) 후 1로. **후보가 0개(모든 회로가 열림)면 기다릴 이유가 없으므로 바로 읽어서 5에서 즉시 502** 로 끝낸다.
 2. **읽기:** `XREADGROUP … COUNT 1 BLOCK 1000`. 없으면 1로.
 3. **하트비트 시작:** 별도 고루틴이 `HEARTBEAT_INTERVAL` 마다 Lua `heartbeat` 를 부른다 — `XPENDING` 으로 이 항목의 소유자가 **아직 나인지** 확인하고, 나일 때만 `XCLAIM … 0 id JUSTID` 로 idle 을 0 으로 되돌린다. 소유자가 바뀌었으면(다른 워커가 회수) 작업 ctx 를 취소하고 **응답·ACK 없이 손을 뗀다.** 하트비트는 읽은 때부터 `Done` 까지 돈다(슬롯을 기다리는 백오프 구간 포함).
 4. **마감 확인:** `deadline_ms` 가 지났으면 호출하지 않고 `Done`, `outcome="expired"`. (게이트웨이는 이미 504 를 줬다.) 슬롯이 필요 없어서 포화 중에도 만료 작업은 여유가 생기는 대로 빠르게 치워진다.
 5. **시도 루프 (§5, §6):** 후보 = 전체 − 열린 것 − 이번 요청에서 시도한 것. **후보가 비었으면 바로 502.** 후보가 있는데 슬롯이 없으면 마감 안에서 백오프로 기다린다(마감이 지나면 4 와 같이 버린다).
 6. **마무리:** 응답 `Push` → `Done`(`XACK` + `XDEL`) → 슬롯 `Release` → 하트비트 중지.
 
-"여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 그룹의 `lag` 에 남는다. 이 수가 수용 제어와 2단계 KEDA 의 신호다. 여유 확인과 슬롯 얻기 사이의 짧은 경쟁으로 읽힌 작업이 잠깐 슬롯을 기다릴 수 있지만, 그 수는 워커 고루틴 수로 묶이고 ADR-016 의 용량 관계에서 거의 0 이다.
+"여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 그룹의 `lag` 에 남는다. 이 수가 수용 제어와 2단계 KEDA 의 신호다.
+
+**경쟁 (T5 에서 확인):** 여유 확인을 통과해 이미 `XREADGROUP BLOCK` 에 들어간 고루틴은, 그 사이 슬롯이 다 차도 작업을 가져간다. 그래서 파드마다 최대 `WORKER_CONCURRENCY` 개의 작업이 `lag` 대신 `pending` 에서 슬롯을 기다릴 수 있다. 이 수는 워커 고루틴 총수로 묶이고, ADR-016 의 용량 관계(고루틴 총수 ≤ 슬롯 총합)에서는 거의 생기지 않는다. 2단계에서 `pending` 도 함께 그려 크기를 확인한다.
 
 ### 3.3 대기 수 (`lag`)
 
@@ -185,7 +189,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | 바이너리 | 변수 | 기본값 | 뜻 |
 | --- | --- | --- | --- |
 | 공통 | `REDIS_ADDR` | (필수) | `host:port` |
-| 공통 | `POD_NAME` | 호스트 이름 | 소비자 이름 · 응답 List 이름 |
+| 공통 | `POD_NAME` | 호스트 이름 | 소비자 이름 · 응답 List 이름. k8s 에선 downward API 로 넣는다. **Mac 에서 직접 실행할 땐 반드시 지정**한다(기본값이 기기 이름이라 로그에 남는다) |
 | 공통 | `LOG_LEVEL` | `info` | slog 수준 |
 | gateway | `LISTEN_ADDR` | `:8000` | |
 | gateway | `MODEL_NAME` | `llmgw-default` | 클라이언트가 보는 모델 이름 |
@@ -209,7 +213,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 - `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5s > 시도 하나의 최대 길이.
 - `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` (하트비트를 두 번 놓쳐도 회수되지 않는다).
 - 워커 `terminationGracePeriodSeconds`(45) > `SHUTDOWN_TIMEOUT`(40).
-- 게이트웨이 `terminationGracePeriodSeconds`(70) > `SHUTDOWN_DELAY`(5) + `REQUEST_TIMEOUT`(60).
+- 게이트웨이 `terminationGracePeriodSeconds`(75) > `SHUTDOWN_DELAY`(5) + `Shutdown` 상한(`REQUEST_TIMEOUT` + 5s = 65). (T6 리뷰에서 70 → 75 로 바로잡음: 같으면 SIGKILL 과 겹친다.)
 - `REPLY_TTL`(60) ≥ `REQUEST_TIMEOUT` 은 필요 없다(응답 List 는 계속 비워지고, TTL 은 죽은 파드의 List 를 치우는 용도다).
 
 `BACKENDS` 예 (ConfigMap, 1단계 local 오버레이):
@@ -238,7 +242,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_gateway_orphan_replies_total` | counter | gateway |
 | `llmgw_worker_jobs_total` | counter · `outcome`(ok · upstream_error · client_error · no_backend · expired · poisoned · abandoned) | worker |
 | `llmgw_worker_queue_wait_seconds` | histogram (넣음 → 읽음) | worker |
-| `llmgw_worker_capacity_waits_total` | counter (여유 확인에서 막힌 횟수) | worker |
+| `llmgw_worker_capacity_waits_total` | counter (여유 확인 또는 시도 루프에서 슬롯이 없어 기다린 횟수) | worker |
 | `llmgw_worker_backend_requests_total` | counter · `backend` · `result`(ok · client_error · busy · error · timeout) | worker |
 | `llmgw_worker_backend_duration_seconds` | histogram · `backend` | worker |
 | `llmgw_worker_fallbacks_total` | counter · `from` · `to` | worker |
@@ -267,7 +271,7 @@ deploy/
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
 - **프로브:** gateway `/readyz`(분배기 동작 중이고 종료 중이 아님. **Redis 상태는 보지 않는다** — Redis 장애 때 모든 게이트웨이가 Endpoints 에서 빠져 연결 거부가 나가는 것보다, 받아서 503 JSON 을 주는 편이 낫다), `/healthz`(프로세스 살아 있음). worker `/healthz`. mock `/healthz`.
 - **종료 순서:**
-  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 마감까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 70`.
+  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 `REQUEST_TIMEOUT` + 5s 까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 75`. Redis 연결 풀은 32 로 고정한다(요청 수와 무관, ADR-014. 부하에서 풀 대기가 생기는지는 2단계에서 본다).
   - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
 - **자원 (작게, 규칙 9):** requests / limits — gateway·worker 50m·64Mi / 500m·128Mi, mock 20m·32Mi / 200m·64Mi, redis 50m·64Mi / 500m·192Mi. 1단계에 떠 있는 파드는 8개.
 - **보안 기본:** 비루트, `readOnlyRootFilesystem: true`, distroless.

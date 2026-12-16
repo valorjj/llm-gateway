@@ -176,7 +176,7 @@
 
 - **선행:** T7, 그리고 메인이 사용자 확인 후 OrbStack k8s 를 켜 둔 상태.
 - **목표:** architecture.md §10 · §11 대로 OrbStack k8s 에 올린다.
-- **만들 것:** `Dockerfile`(멀티스테이지, `gcr.io/distroless/static:nonroot`, 세 바이너리), `.dockerignore`, `deploy/base/*`, `deploy/overlays/local/*`, `scripts/deploy-local.sh`(`docker build -t llm-gateway:dev` → `kubectl apply -k deploy/overlays/local` → `kubectl rollout restart` → `rollout status`). §8 시간 관계(grace 45/70)를 매니페스트에 반영. architecture.md 의 `TODO(verify)` 두 곳을 확인 결과로 바꾼다.
+- **만들 것:** `Dockerfile`(멀티스테이지, `gcr.io/distroless/static:nonroot`, 세 바이너리), `.dockerignore`, `deploy/base/*`, `deploy/overlays/local/*`, `scripts/deploy-local.sh`(`docker build -t llm-gateway:dev` → `kubectl apply -k deploy/overlays/local` → `kubectl rollout restart` → `rollout status`). §8 시간 관계(grace 워커 45 · 게이트웨이 75)를 매니페스트에 반영. 모든 Deployment 에 `POD_NAME` 을 downward API(`metadata.name`)로 넣는다. architecture.md 의 `TODO(verify)` 두 곳을 확인 결과로 바꾼다.
 - **검증:**
   - `kubectl kustomize deploy/overlays/local` 오류 없음, `kubectl apply --dry-run=server -k deploy/overlays/local` 통과.
   - `kubectl --context orbstack -n llm-gateway get pods` 8개 모두 Running/Ready, 재시작 0.
