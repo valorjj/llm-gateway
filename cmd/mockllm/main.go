@@ -12,17 +12,17 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 
 	"github.com/valorjj/llm-gateway/internal/config"
+	"github.com/valorjj/llm-gateway/internal/mockllm"
 )
 
 type settings struct {
 	listenAddr string
 	logLevel   string
-	model      string
-	latencyMS  int
-	maxConc    int
+	mock       mockllm.Config
 }
 
 func load() (settings, error) {
@@ -30,9 +30,18 @@ func load() (settings, error) {
 	s := settings{
 		listenAddr: l.String("LISTEN_ADDR", ":8000"),
 		logLevel:   l.String("LOG_LEVEL", "info"),
-		model:      l.String("MOCK_MODEL", "mock-model"),
-		latencyMS:  l.Int("MOCK_LATENCY_MS", 200),
-		maxConc:    l.Int("MOCK_MAX_CONCURRENCY", 16),
+		mock: mockllm.Config{
+			Model:          l.String("MOCK_MODEL", "mock-model"),
+			LatencyMS:      l.Int("MOCK_LATENCY_MS", 200),
+			JitterMS:       l.Int("MOCK_LATENCY_JITTER_MS", 50),
+			PerTokenMS:     l.Int("MOCK_PER_TOKEN_MS", 5),
+			MaxConcurrency: l.Int("MOCK_MAX_CONCURRENCY", 16),
+			FailRate:       l.Float("MOCK_FAIL_RATE", 0),
+			Seed:           int64(l.Int("MOCK_SEED", 1)),
+		},
+	}
+	if err := s.mock.Validate(); err != nil {
+		l.Errorf("%v", err)
 	}
 	return s, l.Err()
 }
@@ -55,10 +64,13 @@ func run() error {
 	}
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	mux.Handle("GET /metrics", promhttp.Handler())
-	srv := &http.Server{Addr: s.listenAddr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	mock, err := mockllm.New(s.mock, reg)
+	if err != nil {
+		return fmt.Errorf("mockllm: %w", err)
+	}
+	srv := &http.Server{Addr: s.listenAddr, Handler: mock.Handler(), ReadHeaderTimeout: 5 * time.Second}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
