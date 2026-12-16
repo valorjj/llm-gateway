@@ -194,5 +194,5 @@
 
 ## 2 · 3단계 (윤곽, 1단계 끝나고 쪼갠다)
 
-- **2단계:** Prometheus·Grafana(경량 구성, 포트는 §11 표에 추가) → KEDA 설치 · worker `ScaledObject`(lagCount, 최대 12) → gateway 확장 기준 ADR → k6 시나리오(계단식 증가 · 급증 · 장애 주입 중 부하) → 결과 그래프·숫자 문서화, CPU HPA 대조 실험 → 슬롯 반납 빈틈(§14) 영향 측정.
+- **2단계:** Prometheus·Grafana(경량 구성, 포트는 §11 표에 추가) → KEDA 설치 · worker `ScaledObject`(lagCount, 최대 12) → gateway 확장 기준 ADR → k6 시나리오(계단식 증가 · 급증 · 장애 주입 중 부하) → 결과 그래프·숫자 문서화, CPU HPA 대조 실험 → 슬롯 반납 빈틈(§14) 영향 측정 → 강제 종료된 워커의 남은 소비자 정리 방법 결정(§14).
 - **3단계:** GitHub Actions(테스트 + Redis 서비스 컨테이너, 이미지 빌드) → Argo CD(`deploy/` 를 바라봄) → 진짜 vLLM 을 계층 1로(주소는 Secret) → 소개 README(구성도 · 숫자 · 설계 판단).

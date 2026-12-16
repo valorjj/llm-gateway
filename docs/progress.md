@@ -2,6 +2,17 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — V1 클러스터 시나리오 검증 (1단계 마감)
+- **환경:** OrbStack 내장 k8s, gateway 2 · worker 2(동시성 4) · mock-a(계층 1) · mock-b · mock-c(계층 2) · redis 1. `BREAKER_FAILURES` 5, `BREAKER_OPEN` 10s, `HEARTBEAT_INTERVAL` 5s, `CLAIM_MIN_IDLE` 15s, mock 지연 200ms.
+- **1 계층 우선:** 순차 50회 → 200 × 50, 전부 mock-a, 요청당 0.24~0.29s.
+- **3 장애:** mock-a `fail_rate=1` 뒤 순차 50회(20s) → 200 × 50, 전부 mock-b. 두 워커 합계 증가분: mock-a 오류 +10, 폴백 a→b +10, 회로 열림 +2, mock-b 성공 +50. 오류 10 = 회로가 열릴 때마다 연속 실패 5 × 2회. 열린 10s 동안 mock-a 호출 0.
+- **4 회복:** fault 해제 뒤 약 4.0s(남은 `BREAKER_OPEN`)에 다시 mock-a. 이후 추가 오류 0, 마지막 20회 전부 mock-a.
+- **6 워커 죽음:** mock-a 지연 20s 로 늘려 요청 1건을 걸고, `XPENDING` 으로 찾은 소유 파드를 `--grace-period=0 --force` 로 죽임 → 클라이언트 200(mock-a), 총 22.6s(처리 중 약 4s + 회수 대기 약 15s + 재처리). 살아남은 워커 `reclaimed_total` 1. 끝난 뒤 pending 0 · lag 0.
+- **확인된 한계:** 강제 종료된 파드의 소비자 5개(pending 0)가 그룹에 남음 → architecture §14 에 적고, 정리 방법은 2단계 과제로. 일을 쥐지 않은 워커를 강제 종료했을 땐 소비자가 남지 않았음 — kubelet 이 SIGTERM 뒤 짧게 기다리는 사이 빈 워커는 `DELCONSUMER` 까지 끝낸 것으로 보임(`TODO(verify)`).
+- **메인 재확인:** 파드 8개 Running · 재시작 0, consumers 15 중 죽은 파드 몫 5개(pending 0), 순차 10회 200 · 전부 mock-a. 저장소 파일 변경 없음.
+- **1단계 결과:** 게이트웨이 + 모의 백엔드가 k8s 에서 큐잉 · 계층 우선 · 폴백 · 회로 차단 · 회복 · 회수까지 동작. 5xx 0건.
+- **다음 할 일:** 2단계 — Prometheus · Grafana → KEDA → k6. 태스크로 쪼개기 전에 설계 질문부터.
+
 ## 2026-12-16 — T8 컨테이너 · k8s 배포 (1단계 구현 끝)
 - **한 일:** `Dockerfile`(distroless static, 세 바이너리, `USER 65532:65532`), `.dockerignore`, `deploy/base`(namespace · redis · gateway · worker · mock-a/b/c) + `deploy/overlays/local`(BACKENDS ConfigMap, 모의 서버 지연 a 200 · b 300 · c 400ms), `scripts/deploy-local.sh`. OrbStack 내장 k8s(v1.36.5) 를 켜고 배포해 둠.
 - **메인 리뷰에서 바로잡은 것:** 오버레이가 env 를 위치(인덱스)로 덮어써서 base 순서가 바뀌면 다른 값을 조용히 덮어쓸 수 있었음 → 이름으로 병합하는 strategic merge 패치로.
