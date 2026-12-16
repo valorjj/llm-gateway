@@ -2,6 +2,10 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — 서브 세션 이력 정리
+- **한 일:** `docs/sessions/` 에 R1 · T1~T8 · V1 기록 10개와 색인(ADR-017). CLAUDE.md 흐름에 「기록 → archive」 순서 추가. 서브 세션 9개 archive.
+- **다음 할 일:** 2단계 설계 질문부터.
+
 ## 2026-12-16 — V1 클러스터 시나리오 검증 (1단계 마감)
 - **환경:** OrbStack 내장 k8s, gateway 2 · worker 2(동시성 4) · mock-a(계층 1) · mock-b · mock-c(계층 2) · redis 1. `BREAKER_FAILURES` 5, `BREAKER_OPEN` 10s, `HEARTBEAT_INTERVAL` 5s, `CLAIM_MIN_IDLE` 15s, mock 지연 200ms.
 - **1 계층 우선:** 순차 50회 → 200 × 50, 전부 mock-a, 요청당 0.24~0.29s.
