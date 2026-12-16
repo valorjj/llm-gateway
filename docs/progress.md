@@ -2,6 +2,19 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — T7 프로세스 안 끝-끝 테스트
+- **한 일:** `internal/e2e/e2e_test.go` — gateway 1 + worker 2 + 실제 mockllm 핸들러 3(httptest) + 진짜 Redis 를 한 프로세스에서 조립. 부품 버그 없음.
+- **시나리오와 결과(메인 재실행 `-race -count=3`, 매번 통과):**
+  1. 계층 우선: 하나씩 20개 → 전부 200, 전부 mock-a, `model` 공개 이름, 계층 2 호출 0.
+  2. 넘침: mock-a 한도 2 · 지연 200ms · 동시 16 → 전부 200, a·b·c 로 나뉨(T7 실행 a4/b6/c6).
+  3. 장애 주입: mock-a `fail_rate=1` → 전부 200(폴백), `breaker_opened_total{mock-a}` ≥ 1, 열린 동안 mock-a 호출 수 그대로.
+  4. 회복: fault 해제 → `BREAKER_OPEN` 뒤 다시 mock-a.
+  5. 수용 제어: 모든 mock 붙잡음 + `MAX_QUEUE=5` · 동시 30 → 429 18~19 · 200 11~12, 그 밖의 코드 0.
+  6. 워커 죽음: 작업을 쥔 워커를 XPENDING 으로 찾아 죽임 → 남은 워커가 회수(`reclaimed_total`=1), 클라이언트 200.
+- **명세와 다른 점(메인 승인):** 회로가 열린 동안의 검사가 흔들리지 않게 `BREAKER_OPEN` 800ms, 시나리오 3·4 를 한 테스트로.
+- **검증 결과:** `go vet ./...` · `gofmt` 깨끗, 전체 `go test -race ./...` 통과(e2e 1회 약 19s).
+- **다음 할 일:** T8 컨테이너 · k8s 배포 — 그 전에 OrbStack k8s 를 켜도 되는지 사용자 확인.
+
 ## 2026-12-16 — T5 · T6 병렬 구현
 - **한 일:** T5 `internal/backend` · `internal/worker` · `cmd/worker`(처리 루프 · 폴백 · 회로 차단 연동 · 회수 · 우아한 종료), T6 `internal/gateway` · `cmd/gateway`(OpenAI 호환 입구 · 수용 제어 · 대기 · 종료 순서). 기존 패키지 API 부족 없음.
 - **메인 리뷰에서 바로잡은 것:** 게이트웨이 종료 최대 시간(5 + 65 = 70초)이 grace 70초와 같아 SIGKILL 과 겹칠 수 있음 → 설계·T8 명세의 grace 를 75초로. 로컬 실행 때 `POD_NAME` 기본값(기기 이름)이 로그에 남으니 지정하도록 문서화.
