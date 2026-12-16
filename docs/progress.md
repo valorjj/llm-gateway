@@ -2,6 +2,12 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-16 — T1 모듈 골격 · 공통 패키지
+- **한 일:** Go 1.27.5 설치. T1 서브 세션(Sonnet)이 `go.mod`(go-redis v9.24.1 · client_golang v1.25.0), 세 바이너리 뼈대(설정 검증 · `/healthz` · `/metrics` · SIGTERM 종료), `internal/{config,openai,redistest}`, `scripts/test-redis.sh`, `.env.example` 을 만듦.
+- **명세와 다른 점(메인 승인):** `redistest/deps_test.go` 로 `prometheus/testutil` 의 간접 의존성을 미리 고정(뒤 태스크가 `go.mod` 를 안 건드리게), `max_tokens ≤ 0` 도 400, `content` 는 문자열만(`// yagni:`), `config.Loader` 에 `NewLoaderFunc` · `Errorf` 추가.
+- **검증 결과(메인 재실행):** `go build ./...` · `go vet ./...` 통과, `gofmt -l .` 무출력, `go mod tidy` 후 `go.mod`·`go.sum` 변화 없음, `go test -race ./...` 전부 ok, 진짜 Redis(16379)로 redistest 3개 PASS · 정리 후 키 0개. 바이너리: 필수 env 없음/잘못된 값 → exit 1(키 이름 출력), `/healthz` 200, `/metrics` 에 `go_goroutines`, SIGTERM → exit 0.
+- **다음 할 일:** T2 · T3 · T4 병렬 시작.
+
 ## 2026-12-16 — 저장소 시작 · 1단계 설계
 - **한 일:**
   - 문서 틀(CLAUDE.md · README 자리표시 · LICENSE(MIT) · `.gitignore` · `docs/{plan,architecture,decisions,progress,active}.md`).
