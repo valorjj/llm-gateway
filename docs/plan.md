@@ -9,8 +9,9 @@
 | 단계 | 기간 | 산출물 | 보여 주는 축 |
 | --- | --- | --- | --- |
 | 1 | ~12-23 | 게이트웨이 · 워커 · 모의 백엔드, OrbStack k8s 배포, 폴백·회로 차단·죽은 워커 회수가 클러스터에서 동작 | ① 큐·수용 제어·전역 슬롯·연결 수 고정 ② k8s 매니페스트·프로브·우아한 종료 ③ OpenAI(vLLM) 호환 API ⑤ 진짜 Redis 통합 테스트·끝-끝 시나리오 |
+| 1.5 | ~12-19 | 진짜 vLLM 을 모델 서버 PC 에서 연결(ADR-018), 폴백 경계 확인 | ③ 진짜 vLLM ④ 모의↔진짜를 같은 인터페이스로 |
 | 2 | ~12-30 | Prometheus·Grafana, KEDA 로 lag 기준 워커 확장(최대 12, ADR-016), k6 부하 시나리오와 결과 그래프·숫자, CPU HPA 가 안 맞는 근거 | ① 실제 부하 숫자(p95·처리량·거절률) ② 오토스케일 ⑤ 측정 설계 |
-| 3 | ~01-06 | GitHub Actions CI(테스트·이미지), Argo CD GitOps 자동 배포, 진짜 vLLM 을 계층 1로 연결, 소개 README | ② CD ③ 진짜 vLLM ④ 하네스(모의↔진짜를 같은 인터페이스로) ⑥ 같은 입력에 대한 응답 형식 일관성 |
+| 3 | ~01-06 | GitHub Actions CI(테스트·이미지), Argo CD GitOps 자동 배포, 소개 README | ② CD ③ 진짜 vLLM ④ 하네스(모의↔진짜를 같은 인터페이스로) ⑥ 같은 입력에 대한 응답 형식 일관성 |
 | 여유 | ~01-13 | 밀린 것, 스트리밍 여부 재결정(ADR-006), 회고 | — |
 
 ## 1단계 태스크
@@ -192,7 +193,24 @@
 - **방법:** 장애 주입은 `kubectl -n llm-gateway port-forward svc/mock-a 18101:8000` 후 `curl -X PUT localhost:18101/admin/fault …`(distroless 라 exec 불가). 워커 죽이기는 `kubectl delete pod --grace-period=0 --force`. 요청은 셸 반복(`curl` 50회). k6 는 2단계.
 - **보고:** 시나리오별 명령 · 상태 코드 분포 · `X-LLMGW-Backend` 분포 · 각 워커 `/metrics`(port-forward)의 fallbacks · breaker_opened · reclaimed 값. 메인이 `progress.md` 에 옮겨 적는다.
 
+## 1.5단계 — 진짜 vLLM 연결 (ADR-018)
+
+### 준비 (사용자)
+- `.env.example` 을 `.env` 로 복사하고 `VLLM_URL` 을 채운다(`http://<주소>:<포트>`, `/v1` 없이). 값은 출력하지 않는다.
+- vLLM 이 `--api-key` 로 떠 있으면 그 사실만 알려 준다(지금 `internal/backend` 는 인증 헤더를 보내지 않는다 → 필요하면 T9 범위).
+
+### S1 모델 서버 PC 의 vLLM 조사 (읽기 전용)
+- **목표:** 연결 설계에 필요한 숫자를 잰다. 주소는 `.env` 에서만 읽고 어디에도 출력 · 기록하지 않는다.
+- **확인:** ① Mac 에서 `GET /v1/models` 상태 코드와 모델 id ② 요청 1건의 지연(짧은 프롬프트, `max_tokens` 32 · 256) ③ 동시 1 · 4 · 8 · 16 에서의 처리량과 p50 지연(셸 `curl` 반복, k6 는 2단계) ④ 동시 한도 근거(`--max-num-seqs` 등 서버 설정을 알 수 있으면) ⑤ OrbStack k8s 파드 안에서 같은 주소에 닿는지(임시 `curl` 파드, 끝나면 지움) ⑥ 인증 필요 여부(401 인지).
+- **보고:** 위 숫자, 모델 id, 닿는지 여부. 결과는 메인이 `docs/sessions/S1.md` 에 기록.
+
+### 결정 질문 (S1 뒤, 하나씩)
+vLLM 의 계층과 `max_concurrency`, 모의 서버의 계층 재배치, ADR-016 용량 관계(슬롯 총합 · KEDA 최대) 갱신, 공개 모델 이름.
+
+### T9 vLLM 연결 · V2 클러스터 검증
+결정 뒤에 명세를 쓴다(Secret 은 `.env` 에서 `kubectl create secret` 으로만, 매니페스트 커밋 금지).
+
 ## 2 · 3단계 (윤곽, 1단계 끝나고 쪼갠다)
 
 - **2단계:** Prometheus·Grafana(경량 구성, 포트는 §11 표에 추가) → KEDA 설치 · worker `ScaledObject`(lagCount, 최대 12) → gateway 확장 기준 ADR → k6 시나리오(계단식 증가 · 급증 · 장애 주입 중 부하) → 결과 그래프·숫자 문서화, CPU HPA 대조 실험 → 슬롯 반납 빈틈(§14) 영향 측정 → 강제 종료된 워커의 남은 소비자 정리 방법 결정(§14).
-- **3단계:** GitHub Actions(테스트 + Redis 서비스 컨테이너, 이미지 빌드) → Argo CD(`deploy/` 를 바라봄) → 진짜 vLLM 을 계층 1로(주소는 Secret) → 소개 README(구성도 · 숫자 · 설계 판단).
+- **3단계:** GitHub Actions(테스트 + Redis 서비스 컨테이너, 이미지 빌드) → Argo CD(`deploy/` 를 바라봄) → 소개 README(구성도 · 숫자 · 설계 판단).
