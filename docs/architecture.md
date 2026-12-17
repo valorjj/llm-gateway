@@ -101,7 +101,7 @@ sequenceDiagram
 
 ### 3.1 키와 필드
 
-- Stream `llmgw:jobs`, 소비자 그룹 `llmgw:workers`. 그룹은 `XGROUP CREATE llmgw:jobs llmgw:workers 0 MKSTREAM`(이미 있으면 `BUSYGROUP` 무시). 시작 ID 를 `0` 으로 해 그룹보다 먼저 들어온 작업도 읽는다.
+- Stream `llmgw:jobs`, 소비자 그룹 `workers`(키 접두사는 Stream 에만 붙는다). 그룹은 `XGROUP CREATE llmgw:jobs workers 0 MKSTREAM`(이미 있으면 `BUSYGROUP` 무시). 시작 ID 를 `0` 으로 해 그룹보다 먼저 들어온 작업도 읽는다.
 - 소비자 이름 `{POD_NAME}-{고루틴 번호}`, 회수 담당은 `{POD_NAME}-reclaim`.
 - 작업 필드: `id`, `reply_to`(게이트웨이 파드), `deadline_ms`, `enqueued_ms`, `body`(원 요청 JSON).
 
@@ -250,6 +250,9 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_reclaimed_total` | counter | worker |
 | `llmgw_worker_consumers_deleted_total` | counter (남은 소비자 정리, 2단계 · ADR-026) | worker |
 | `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total` · `llmgw_gateway_redis_pool_{total,idle}_conns` | counter / gauge (go-redis `PoolStats`, 2단계 · ADR-025) | gateway |
+| `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (스크랩 때 `XINFO GROUPS`, 2단계 · R2) | gateway |
+| `llmgw_worker_inflight` | gauge (처리 중인 작업, 2단계 · R2) | worker |
+| `llmgw_worker_breaker_open{backend}` | gauge (스크랩 때 회로 상태 0/1, 2단계 · R2) | worker |
 | `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge | mockllm |
 
 지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 §15.
@@ -355,9 +358,12 @@ deploy/
 
 ### 15.2 관측 (ADR-021)
 
-- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`(부하가 끝나면 숫자는 문서로 옮긴다). 대상은 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics` 와 kubelet cAdvisor(컨테이너 CPU · 메모리, ClusterRole 로 노드 프록시 읽기). k6 결과를 받으려고 remote write 수신을 켠다. 메모리 한도 512Mi.
-- **Grafana:** 데이터소스와 대시보드 JSON 을 프로비저닝으로 자동 등록. 익명 읽기만, port-forward 로만 연다(§11: 19090 · 13000).
-- **대시보드 한 장 (위에서 아래로 한 시간축):** ① k6 도착률 · 200 · 429 · 5xx ② 클라이언트 p50 · p95 · p99 ③ 큐 lag · 워커 파드 수(`count(up{app="worker"} == 1)`) ④ 워커 CPU(cAdvisor) ⑤ 백엔드별 처리량 · 슬롯 사용 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀 대기(ADR-025).
+- **네임스페이스:** 관측 스택은 `llm-gateway-mon` 에 따로 둔다. 런마다 `llm-gateway` 를 지우고 새로 올려도(15.5) 시계열이 이어진다.
+- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`, 메모리 한도 512Mi. 대상: 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics`, kubelet cAdvisor(컨테이너 CPU · 메모리, 노드 전체 CPU — ClusterRole 로 노드 프록시 읽기), KEDA 오퍼레이터 지표. k6 결과용 remote write 수신을 켠다. Service 는 ClusterIP.
+- **Grafana:** 데이터소스 · 대시보드 JSON 은 프로비저닝. 익명 Viewer 만, 로그인 폼 끔. 관리자 비밀번호는 설치 스크립트가 무작위로 만들어 Secret 에 넣는다(저장소 · 출력에 없음). 메모리 한도 256Mi, Service 는 ClusterIP, port-forward 로만 연다(§11: 19090 · 13000). 화면을 캡처해 문서에 쓸 때는 노드 이름 · IP 가 안 보이는지 확인한다.
+- **새 지표(§9 에 추가):** `llmgw_queue_lag` · `llmgw_queue_pending`(게이트웨이가 스크랩 때 `XINFO GROUPS` 로 읽는 게이지, 1s 타임아웃), `llmgw_worker_inflight`(워커가 처리 중인 작업), `llmgw_worker_breaker_open{backend}`(스크랩 때 회로 상태), 게이트웨이 Redis 풀 통계(ADR-025). 게이트웨이 지연 히스토그램 버킷에 3 · 4 · 6 · 8s 를 더한다(판정 기준 경계).
+- **대시보드 한 장 (한 시간축):** ① k6 도착률 · 200 · 429 · 5xx · dropped ② 게이트웨이 p50 · p95 · p99(히스토그램) ③ lag · pending · 워커 파드 수(`count(up{app="worker"} == 1)` — 종료 중인 파드도 잠깐 세는 근사) ④ 워커 CPU · 노드 CPU ⑤ 백엔드별 처리량 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀.
+- **메모리 예산:** 관측 · KEDA · metrics-server · k6 를 합쳐 1.5~2.5GiB 늘어난다(R2 추정). 부하가 끝나면 모두 내린다.
 
 ### 15.3 모의 지연 보정 (ADR-027)
 
@@ -372,35 +378,41 @@ deploy/
 - 요청 하나 ≈ 0.35~0.45s + 0.64~2.56s → 평균 약 1.9s. **천장 ≈ 슬롯 48 ÷ 1.9s ≈ 25 rps.** 워커 2개(동시 8) ≈ 4 rps, 워커 12개(동시 48) ≈ 25 rps. ADR-016 의 관계(워커 12 × 4 = 슬롯 48)는 그대로다.
 - `MAX_QUEUE` 는 리틀의 법칙으로 정한다: 대기 시간 ≈ 큐 길이 ÷ 처리량. 천장에서 대기를 2s 안팎으로 묶으려면 25 rps × 2s = **50**. `load*` 오버레이는 `MAX_QUEUE=50`.
 
-### 15.4 확장 (ADR-016, 022, 025)
+### 15.4 확장 (ADR-016, 022, 025, 028)
 
-- **워커 — KEDA `ScaledObject`:** redis-streams 스케일러, 그룹 `workers` 의 `lagCount` 목표 **4**(파드 하나가 한 번에 받는 양 = `WORKER_CONCURRENCY`). `minReplicaCount` 1, `maxReplicaCount` 12, `pollingInterval` 5s, `cooldownPeriod` 60s. lag 는 "여유가 없어 아직 안 읽힌 작업"이라(§3.2) 그대로 "워커가 모자란 정도"다.
-- **워커 — CPU HPA(비교용):** CPU 요청 50m 의 70%, 최소 1 · 최대 12. §13 의 주장대로라면 큐가 쌓여도 거의 늘지 않는다. 실제 CPU 사용률을 함께 그려 판단한다.
-- **워커 — 고정 2(기준선).**
+- **워커 — KEDA `ScaledObject` (ADR-028):** redis-streams 트리거 둘 — `lagCount` 4 · `pendingEntriesCount` 4(그룹 `workers`, 주소 `redis.llm-gateway.svc.cluster.local:6379`). 필요한 워커 수 ≈ ⌈max(lag, pending) ÷ 4⌉. 바쁜 워커는 pending 이 붙잡고, 대기가 생기면 lag 가 늘린다. `minReplicaCount` 1, `maxReplicaCount` 12, `pollingInterval` 5s. `cooldownPeriod` 는 0 으로 내릴 때만 쓰이므로 두지 않는다.
+- **안정화(`behavior`, 세 구성 공통):** 확장 — 안정화 0s, 15s 마다 최대 4개 추가. 축소 — 안정화 60s, 30s 마다 최대 50%. 기본값(축소 300s)이면 시나리오 안에서 축소가 안 보인다(R2 2번).
+- **불변식:** `lagCount × maxReplicaCount ≤ MAX_QUEUE`(4 × 12 = 48 ≤ 50). 최대로 늘어난 뒤에야 429 가 나가기 시작한다.
+- **워커 — CPU HPA(비교용):** 같은 `behavior`, CPU 요청 50m 의 70%, 최소 1 · 최대 12. 요청값(50m)은 세 구성 모두 같다. 논거는 요청값이 아니라 "파드 CPU 는 그 파드의 처리량(최대 약 2.1 rps)에 비례하고, 큐가 얼마나 쌓였든 상한이 같다"는 점이다 — 그래서 CPU 는 대기 길이를 알려 주지 못한다(§13). 측정에서 워커 CPU 를 함께 그려 이 주장을 확인한다.
+- **워커 — 고정 2(기준선) · 고정 12(L2 상한 참고).** 고정 12 와 KEDA 의 pod-seconds(파드 수 × 시간)를 비교해 비용도 적는다.
 - **게이트웨이:** 고정 2(ADR-025). 병목이 아님을 15.2 ⑥ 으로 보인다.
 
 ### 15.5 부하와 판정 (ADR-023, 024)
 
-k6 는 `grafana/k6` Job(CPU 한도 1, 버전 고정), 도착률 고정(열린 모델), 결과는 Prometheus remote write + Job 로그 요약. 결과 원본은 `loadtest/results/`(git 제외)에 두고 숫자만 문서로 옮긴다.
+- **k6:** `grafana/k6` Job(버전 고정, CPU 한도 1 · 메모리 512Mi), 도착률 고정(열린 모델), 단계마다 `stage` 태그. 결과는 Prometheus remote write(`testid` = run_id) + Job 로그의 끝 요약. 원본은 `loadtest/results/`(git 제외).
+- **런 격리 (R2 4번):** 런마다 `llm-gateway` 네임스페이스를 지우고 해당 구성으로 새로 올린다(Redis · 모의 fault · HPA/ScaledObject 가 남지 않음). `scripts/loadtest.sh <구성> <시나리오>` 가 배포 → Ready 대기 → k6 Job → 요약 저장 → run_id 기록까지 한다.
 
 | 시나리오 | 부하 | 구성 | 보려는 것 |
 | --- | --- | --- | --- |
 | L1 계단 | 2 → 6 → 12 → 18 → 24 rps, 단계마다 3분 | 고정 2 · CPU HPA · KEDA | 처리량이 워커 수를 따라가는가, 구성별 p95 · 429 |
-| L2 급증 | 3 rps 2분 → 20 rps 5분 → 3 rps 3분 | 고정 2 · CPU HPA · KEDA | 확장 · 축소 반응 시간, 축소 중 5xx |
-| L3 천장 위 | 40 rps 3분 | KEDA | 넘친 만큼 빠른 429, 수용된 요청의 p95 유지 |
-| L4 장애 중 부하 | 15 rps 6분, 2분째 mock-a `fail_rate=1` · 4분째 해제 | KEDA | 폴백 · 회로 · 회복이 부하 중에도 5xx 없이 |
+| L2 급증 | 3 rps 2분 → 20 rps 5분 → 3 rps 6분 | 고정 2 · CPU HPA · KEDA · 고정 12 | 확장 · 축소 반응, 축소 중 5xx, pod-seconds |
+| L3 천장 위 | 40 rps 3분 | KEDA | 넘친 만큼 빠른 429, 수용된 요청 p95 유지 |
+| L4 장애 중 부하 | 12 rps 6분, 2분째 mock-a `fail_rate=1` · 4분째 해제(k6 가 시간에 맞춰 mock-a admin 호출) | KEDA | 폴백 · 회로 · 회복이 부하 중에도 5xx 없이. mock-a 없을 때 천장 ≈ 16 rps 라 12 rps 로 둔다 |
+| L5 오래 버티기 | 15 rps 20분 | KEDA | 출렁임 없이 워커 수가 안정되는가(R2 1번) |
 
-**판정 기준 (부하 전에 고정, ADR-024):**
+**판정 기준 (부하 전에 고정, ADR-024). 판정은 게이트웨이 히스토그램을 PromQL 로 구간 전체에 대해 계산하고(`histogram_quantile(0.95, sum by (le) (increase(...[구간])))`), k6 끝 요약으로 교차 확인한다.**
 
-1. **천장 아래(≤ 20 rps), KEDA, 확장이 끝난 구간:** 5xx 0.1% 미만, 429 0, 수용된 요청 p95 ≤ 4s · p99 ≤ 6s.
-2. **천장 위(L3):** 5xx 0.1% 미만. 넘친 요청은 429 로 빨리 거절(429 의 p95 ≤ 100ms). 수용된 요청 p95 ≤ 4s + 2s(큐 대기 상한, 15.3).
-3. **확장 반응(L2, KEDA):** 급증 시작 → 첫 새 워커 Ready ≤ 30s, p95 가 기준 1 로 돌아오기까지 ≤ 90s. 축소 중 5xx 0(우아한 종료).
-4. **비교(L1 · L2):** 같은 부하에서 KEDA 의 처리량이 고정 2 보다 높고, CPU HPA 는 lag 가 쌓여도 덜 늘어남을 CPU 사용률과 함께 보인다(§13).
-5. **게이트웨이(ADR-025):** 전 구간에서 게이트웨이 CPU 가 한도의 50% 미만, Redis 풀 대기(timeouts) 0.
+0. **전제(아니면 그 런은 무효):** k6 `dropped_iterations` 0, 노드 CPU 85% 초과가 30초 이상 이어지지 않음.
+1. **천장 아래(≤ 20 rps), KEDA, 확장이 끝난 구간(단계 시작 60초 뒤부터):** 5xx 0.1% 미만, 429 0, 수용된 요청 p95 ≤ 4s · p99 ≤ 6s.
+2. **천장 위(L3):** 5xx 0.1% 미만. 넘친 요청은 429 로 빨리 거절(429 p95 ≤ 100ms). 수용된 요청 p95 ≤ 6s(4s + 큐 대기 상한 2s, 15.3).
+3. **확장 반응(L2, KEDA):** 급증 시작 → 첫 새 워커 Ready ≤ 45s. 급증 첫 60초 동안 429 ≤ 5% 는 허용, 그 뒤는 기준 1. 축소 중 5xx 0.
+4. **비교(L1 · L2):** 같은 부하에서 KEDA 처리량 > 고정 2, KEDA pod-seconds < 고정 12, CPU HPA 는 lag 가 쌓여도 덜 늘어남을 워커 CPU 와 함께 보인다(§13).
+5. **안정(L5):** 마지막 15분 동안 워커 수 변동 ±1 이내, 기준 1 충족.
+6. **게이트웨이(ADR-025):** 전 구간에서 게이트웨이 CPU < 한도의 50%, Redis 풀 timeouts 0.
 
-기준을 못 넘으면 고치지 않고 그대로 적은 뒤, 원인과 다음 조치를 따로 정한다.
+기준을 못 넘으면 고치지 않고 그대로 적은 뒤, 원인과 다음 조치를 따로 정한다. 수용 제어는 "lag 확인 → XADD" 가 원자적이지 않아 순간적으로 `MAX_QUEUE` 를 조금 넘을 수 있다(§14).
 
 ### 15.6 남은 소비자 정리 (ADR-026)
 
-회수 루프가 1분마다 `XINFO CONSUMERS` 를 보고, pending 0 이고 오래(10분) 조용한 소비자를 `delconsumer.lua`(pending 0 일 때만 지움)로 지운다. 지운 수는 `llmgw_worker_consumers_deleted_total`. `TODO(verify)`: 판단 기준을 `idle` 로 할지 `inactive` 로 할지.
+회수 루프가 1분마다 `XINFO CONSUMERS` 를 보고, pending 0 이고 10분 이상 조용한 소비자를 `delconsumer.lua`(pending 0 일 때만 지움)로 지운다. 지운 수는 `llmgw_worker_consumers_deleted_total`. 살아 있는 소비자는 최대 1초마다 `XREADGROUP` 을 시도하므로 10분 기준에 걸리지 않는다. `TODO(verify)`: 판단 기준 `idle` · `inactive` 선택, 그리고 `XREADGROUP BLOCK` 중인 소비자를 지웠을 때의 동작(T11 테스트로 확인).
 
