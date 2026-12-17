@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-18 — T14 첫 CI 실행과 T15 Argo CD
+- **한 일:** 푸시 뒤 첫 CI(test → image → bump) 성공, 봇이 gitops 태그 커밋. GHCR 이미지는 따로 공개하지 않아도 인증 없이 받아짐. T15 로 Argo CD v3.6.7 설치 · Application · `scripts/argocd.sh`. 상세는 `docs/sessions/T15.md`.
+- **검증 결과:** `argocd.sh up` 37초 → `Synced/Healthy`, 이미지 5개 = gitops 태그, chat 200, selfHeal 2→5→2 1초, `down` 70초 뒤 네임스페이스 · CRD · ClusterRole 0. Argo CD 메모리 245 ~ 318Mi.
+- **다음 할 일:** D1(README) 명세 작성 → D1. `TODO(verify)`: 새 태그를 Argo CD 가 받아 배포하는 끝-끝.
+
 ## 2026-12-17 — 3단계 설계와 T14 CI
 - **한 일:** 3단계 결정 ADR-031(GHCR) · 032(CI 가 태그 커밋) · 033(Argo CD 전체 설치, 필요할 때만), architecture §16. T14 로 GitHub Actions(test → 다중 아키텍처 이미지 → gitops 태그 커밋), gitops 오버레이, Dockerfile 교차 컴파일. 상세는 `docs/sessions/T14.md`.
 - **검증 결과:** 로컬 — `docker build` · `buildx --platform linux/amd64,linux/arm64` 성공, gitops 렌더 이미지 5개 GHCR, 로컬 배포 `readyz 200`. GitHub 실행은 아직.
