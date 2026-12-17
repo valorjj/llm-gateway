@@ -1,0 +1,43 @@
+# 이미지: grafana/k6 2.4.0 (2026-11-12 릴리스, 태그 + 다이제스트 고정). 지표는 Prometheus remote write 로, 요약은 Job 로그 끝에.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: k6
+  labels: {app: k6}
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels: {app: k6}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 12345
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: k6
+          image: grafana/k6:2.4.0@sha256:d41bb79cd8de5a7ad619b53570e3712633e8bff0937010a5c6c57a4747e7a276
+          args: ["run", "--out", "experimental-prometheus-rw", "/scripts/scenarios.js"]
+          env:
+            - {name: SCENARIO, value: "__SCENARIO__"}
+            - {name: TESTID, value: "__RUN_ID__"}
+            - {name: TARGET, value: "http://gateway.llm-gateway.svc:18000"}
+            - {name: MODEL_NAME, value: "llmgw-default"}
+            - {name: K6_PROMETHEUS_RW_SERVER_URL, value: "http://prometheus.llm-gateway-mon.svc:9090/api/v1/write"}
+            - {name: K6_PROMETHEUS_RW_TREND_STATS, value: "p(50),p(95),p(99)"}
+            - {name: K6_PROMETHEUS_RW_PUSH_INTERVAL, value: "5s"}
+            - {name: K6_NO_USAGE_REPORT, value: "true"}
+          resources:
+            requests: {cpu: 200m, memory: 128Mi}
+            limits: {cpu: "1", memory: 512Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+      volumes:
+        - name: scripts
+          configMap: {name: k6-scripts}

@@ -1,0 +1,126 @@
+// k6 시나리오 (ADR-023 · 024, architecture §15.5). SCENARIO 환경변수 하나로 단계를 고른다.
+//   SMOKE(연습, 2 rps 1분) · L1 계단 · L2 급증 · L3 천장 위 · L4 장애 중 부하 · L5 오래 버티기
+// 열린 모델(constant-arrival-rate)만 쓴다. 단계마다 시나리오 하나(startTime 으로 이어 붙임), 태그 stage.
+// 판정은 §15.5 PromQL 이 한다 — 여기에는 thresholds 를 두지 않는다. 끝 요약은 handleSummary 가 JSON 한 줄로 찍는다.
+import http from 'k6/http';
+import exec from 'k6/execution';
+import { Counter, Trend } from 'k6/metrics';
+
+const TARGET = __ENV.TARGET || 'http://gateway.llm-gateway.svc:18000';
+const MODEL = __ENV.MODEL_NAME || 'llmgw-default';
+const SCENARIO = __ENV.SCENARIO || 'SMOKE';
+const TESTID = __ENV.TESTID || 'manual';
+const MOCK_A = __ENV.MOCK_A || 'http://mock-a:8000';
+const MAX_RESP_S = 8; // 최대 응답 시간(풀 VU 계산용, §15.5)
+
+// [이름, 도착률 rps, 길이 초]. 앞 단계가 끝나면 다음 단계가 시작한다.
+const PLANS = {
+  SMOKE: [['smoke_2rps', 2, 60]],
+  L1: [['r2', 2, 180], ['r6', 6, 180], ['r12', 12, 180], ['r18', 18, 180], ['r24', 24, 180]],
+  L2: [['base3', 3, 120], ['spike20', 20, 300], ['after3', 3, 360]],
+  L3: [['over40', 40, 180]],
+  L4: [['fault12', 12, 360]],
+  L5: [['hold15', 15, 1200]],
+};
+const plan = PLANS[SCENARIO];
+if (!plan) throw new Error(`unknown SCENARIO ${SCENARIO} (SMOKE, L1..L5)`);
+
+const scenarios = {};
+const stages = [];
+let offset = 0;
+for (const [name, rate, dur] of plan) {
+  const vus = Math.ceil(rate * MAX_RESP_S * 1.5);
+  scenarios[name] = {
+    executor: 'constant-arrival-rate',
+    exec: 'chat',
+    rate, timeUnit: '1s', duration: `${dur}s`, startTime: `${offset}s`,
+    preAllocatedVUs: vus, maxVUs: vus,
+    tags: { stage: name },
+  };
+  stages.push({ name, rps: rate, start_s: offset, end_s: offset + dur });
+  offset += dur;
+}
+const totalS = offset;
+
+if (SCENARIO === 'L4') {
+  // mock-a 에 시간에 맞춰 장애 주입 · 해제(2분째 fail_rate 1, 4분째 0)
+  for (const [name, at, rate] of [['fault_on', 120, 1], ['fault_off', 240, 0]]) {
+    scenarios[name] = {
+      executor: 'per-vu-iterations', exec: 'fault', vus: 1, iterations: 1, maxDuration: '30s',
+      startTime: `${at}s`, env: { FAIL_RATE: String(rate) }, tags: { stage: name },
+    };
+  }
+}
+
+export const options = {
+  scenarios,
+  // testid 는 모든 지표의 라벨이 된다(Prometheus remote write). 대시보드 변수와 같은 이름.
+  tags: { testid: TESTID },
+  summaryTrendStats: ['min', 'med', 'p(95)', 'p(99)', 'max'],
+};
+
+const c200 = new Counter('llmgw_resp_200');
+const c429 = new Counter('llmgw_resp_429');
+const c5xx = new Counter('llmgw_resp_5xx');
+const cOther = new Counter('llmgw_resp_other'); // 그 밖의 4xx · 연결 오류(status 0)
+const lat200 = new Trend('llmgw_latency_200', true);
+const faultFail = new Counter('llmgw_fault_call_failed');
+
+const TOKENS = [64, 128, 256];
+const WORD = 'lorem ';
+// 프롬프트는 max_tokens 이상 단어 — 모의 서버는 사용자 메시지를 되풀이하고 완성 토큰 = min(단어 수, max_tokens)(§15.3)
+const PROMPTS = TOKENS.map((t) => WORD.repeat(t + 8).trim());
+
+export function setup() {
+  console.log(`LLMGW_START ${Date.now()} scenario=${SCENARIO} testid=${TESTID}`);
+}
+
+export function chat() {
+  const i = exec.scenario.iterationInTest % TOKENS.length;
+  const body = JSON.stringify({
+    model: MODEL,
+    max_tokens: TOKENS[i],
+    messages: [{ role: 'user', content: PROMPTS[i] }],
+  });
+  const res = http.post(`${TARGET}/v1/chat/completions`, body, {
+    headers: { 'Content-Type': 'application/json' },
+    timeout: '30s',
+  });
+  if (res.status === 200) { c200.add(1); lat200.add(res.timings.duration); }
+  else if (res.status === 429) c429.add(1);
+  else if (res.status >= 500) c5xx.add(1);
+  else cOther.add(1);
+}
+
+export function fault() {
+  const res = http.put(`${MOCK_A}/admin/fault`, JSON.stringify({ fail_rate: Number(__ENV.FAIL_RATE) }), {
+    headers: { 'Content-Type': 'application/json' },
+    timeout: '10s',
+  });
+  console.log(`LLMGW_FAULT fail_rate=${__ENV.FAIL_RATE} status=${res.status} at=${Date.now()}`);
+  if (res.status !== 200) faultFail.add(1);
+}
+
+export function handleSummary(data) {
+  const m = data.metrics;
+  const v = (name, key) => (m[name] && m[name].values && m[name].values[key] !== undefined ? m[name].values[key] : 0);
+  const out = {
+    scenario: SCENARIO,
+    testid: TESTID,
+    end_epoch_ms: Date.now(),
+    planned_duration_s: totalS,
+    stages,
+    responses: {
+      '200': v('llmgw_resp_200', 'count'),
+      '429': v('llmgw_resp_429', 'count'),
+      '5xx': v('llmgw_resp_5xx', 'count'),
+      other: v('llmgw_resp_other', 'count'),
+    },
+    http_reqs: v('http_reqs', 'count'),
+    dropped_iterations: v('dropped_iterations', 'count'),
+    latency_200_ms: { p50: v('llmgw_latency_200', 'med'), p95: v('llmgw_latency_200', 'p(95)'), p99: v('llmgw_latency_200', 'p(99)'), max: v('llmgw_latency_200', 'max') },
+    latency_all_ms: { p50: v('http_req_duration', 'med'), p95: v('http_req_duration', 'p(95)'), p99: v('http_req_duration', 'p(99)'), max: v('http_req_duration', 'max') },
+    fault_call_failed: v('llmgw_fault_call_failed', 'count'),
+  };
+  return { stdout: `LLMGW_SUMMARY ${JSON.stringify(out)}\n` };
+}

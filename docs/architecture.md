@@ -301,6 +301,7 @@ deploy/
 | Mac (port-forward 때만) | 18101–18103 | mock-a/b/c 장애 주입 |
 | Mac (k8s 없이 직접 실행할 때만) | 18001 | worker 지표 |
 | Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
+| Mac (`scripts/loadtest.sh` 판정 때만, 잠깐) | **19190** | Prometheus port-forward (손으로 연 19090 과 겹치지 않게) |
 | 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker 지표 / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
@@ -405,6 +406,7 @@ deploy/
 
 - **k6:** `grafana/k6` Job(버전 고정, CPU 한도 1 · 메모리 512Mi), 도착률 고정(열린 모델), 단계마다 `stage` 태그. 결과는 Prometheus remote write(`testid` = run_id) + Job 로그의 끝 요약. 원본은 `loadtest/results/`(git 제외).
 - **런 격리 (R2 4번):** 런마다 `llm-gateway` 네임스페이스를 지우고 해당 구성으로 새로 올린다(Redis · 모의 fault · HPA/ScaledObject 가 남지 않음). `scripts/loadtest.sh <구성> <시나리오>` 가 배포 → Ready 대기 → k6 Job → 요약 저장 → run_id 기록까지 한다.
+- **실행 방법:** `scripts/monitoring.sh up`(load-hpa · load-keda 는 `scripts/addons.sh up` 도) 뒤 `scripts/loadtest.sh <load|load-fixed12|load-hpa|load-keda> <SMOKE|L1~L5>`. 결과는 `loadtest/results/<run_id>/`(`k6.log` · `summary.json` · `meta.json` · `workers.json` · `verdict.json`). 판정 쿼리는 `scripts/verdict.promql`(기준 번호별) 을 `scripts/verdict.py` 가 구간마다 돌린다. 연습용 `SMOKE`(2 rps 1분)는 판정 대상이 아니다. k6 는 `grafana/k6:2.4.0`(다이제스트 고정). `experimental-prometheus-rw` 출력은 k6 v3 에서 제거 예정이라는 경고가 뜬다(v2 에서는 동작).
 
 | 시나리오 | 부하 | 구성 | 보려는 것 |
 | --- | --- | --- | --- |

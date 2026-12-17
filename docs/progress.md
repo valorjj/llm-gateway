@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — T13 k6 Job · 런 스크립트
+- **한 일:** k6 2.4.0 Job · 시나리오 SMOKE · L1~L5, `scripts/loadtest.sh <구성> <시나리오>` 한 줄로 배포 → 부하 → 결과 → 판정(`verdict.json`). 메인이 판정 쿼리 2건(평균 · 큐 최대)과 HPA 대기 조건을 고침. 상세는 `docs/sessions/T13.md`.
+- **검증 결과:** SMOKE 를 `load` · `load-keda` · `load-hpa` 에서 — 모두 200 약 120 · 5xx 0 · 429 0 · dropped 0, 판정 0 · 1 · 6 통과, k6 ↔ 게이트웨이 건수 차이 0%.
+- **다음 할 일:** V3(L1 · L2 구성별 측정). 런 하나에 배포 약 3분 + 부하 길이.
+
 ## 2026-12-17 — T12 확장 장치 · 부하 구성 (ADR-029)
 - **한 일:** KEDA v2.21.2 · metrics-server v0.9.1(버전 고정, 저장소 보관), `load` · `load-fixed12` · `load-hpa` · `load-keda`. 재검증에서 KEDA 가 확장하지 않는 런 → 부하 중 Redis `lag` 가 nil(KEDA 는 0)인 것과 ADR-028 식의 빈틈 → **ADR-029**: KEDA `streamLength` 4, 대기 수 = `XLEN − pending`. 상세는 `docs/sessions/T12.md`.
 - **검증 결과:** 재배포 5초 뒤 동시 40 · 60초 → 워커 1 → 10(45초), 200 응답 2474건(이전 구성 420건), 2분 뒤 1로 축소. CPU HPA 는 같은 부하에서 1 고정(CPU 4~8%). `go test -race ./...` 전부 ok.

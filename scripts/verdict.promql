@@ -1,0 +1,35 @@
+# §15.5 판정 쿼리 (ADR-024). scripts/verdict.py 가 {D}(구간 초) · {TID}(run_id) · {CORES}(노드 코어 수)를 채워
+# 구간 끝 시각에서 즉시 쿼리(instant query)로 돌린다. "이름: 식" 한 줄 = 쿼리 하나. 기준 번호는 이름 앞머리.
+#
+# 기준 0 — 전제(아니면 그 런은 무효)
+c0_dropped: sum(increase(k6_dropped_iterations_total{testid="{TID}"}[{D}s])) or vector(0)
+c0_node_cpu_sustained: max_over_time(min_over_time((sum(rate(node_cpu_usage_seconds_total[30s])) / {CORES})[30s:5s])[{D}s:5s])
+#
+# 기준 1 · 2 · 3 — 게이트웨이 히스토그램/카운터를 구간 전체에 대해 (수용된 요청 = code 200)
+c1_5xx_ratio: (sum(increase(llmgw_gateway_requests_total{code=~"5.."}[{D}s])) or vector(0)) / sum(increase(llmgw_gateway_requests_total[{D}s]))
+c1_429_count: sum(increase(llmgw_gateway_requests_total{code="429"}[{D}s])) or vector(0)
+c1_429_ratio: (sum(increase(llmgw_gateway_requests_total{code="429"}[{D}s])) or vector(0)) / sum(increase(llmgw_gateway_requests_total[{D}s]))
+c1_p95_200: histogram_quantile(0.95, sum by (le) (increase(llmgw_gateway_request_duration_seconds_bucket{code="200"}[{D}s])))
+c1_p99_200: histogram_quantile(0.99, sum by (le) (increase(llmgw_gateway_request_duration_seconds_bucket{code="200"}[{D}s])))
+c2_p95_429: histogram_quantile(0.95, sum by (le) (increase(llmgw_gateway_request_duration_seconds_bucket{code="429"}[{D}s])))
+c1_requests: sum(increase(llmgw_gateway_requests_total[{D}s]))
+c1_requests_200: sum(increase(llmgw_gateway_requests_total{code="200"}[{D}s])) or vector(0)
+#
+# 교차 확인(명세 검증 3) — 런마다 네임스페이스가 새라 게이트웨이 카운터는 0 에서 시작한다. 끝 시각의 누적값끼리 비교
+x_k6_reqs: sum(k6_http_reqs_total{testid="{TID}"})
+x_gw_reqs: sum(llmgw_gateway_requests_total)
+#
+# 기준 4 — 비교용 원값(런 사이 비교는 메인/V 가). 워커 수 = count(up == 1), 파드초 = 5s 표본 합 × 5
+c4_pod_seconds: sum_over_time(count(up{app="worker"} == 1)[{D}s:5s]) * 5
+c4_worker_cpu_cores_avg: avg_over_time(avg(sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="llm-gateway",container="worker"}[30s])))[{D}s:5s])
+c4_worker_cpu_cores_max: max_over_time(avg(sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="llm-gateway",container="worker"}[30s])))[{D}s:5s])
+# 게이트웨이 2개가 같은 값을 내므로 sum 이 아니라 max
+c4_queue_max: max_over_time(max(llmgw_queue_lag)[{D}s:5s])
+#
+# 기준 5 — 워커 수 변동(구간 안 최대 − 최소, ±1 이내 = 2 이하)
+c5_workers_max: max_over_time(count(up{app="worker"} == 1)[{D}s:5s])
+c5_workers_min: min_over_time(count(up{app="worker"} == 1)[{D}s:5s])
+#
+# 기준 6 — 게이트웨이 (CPU 한도 500m 의 50% = 0.25 코어)
+c6_gateway_cpu_max: max_over_time(max(sum by (pod) (rate(container_cpu_usage_seconds_total{namespace="llm-gateway",container="gateway"}[30s])))[{D}s:5s])
+c6_pool_timeouts: sum(increase(llmgw_gateway_redis_pool_timeouts_total[{D}s])) or vector(0)

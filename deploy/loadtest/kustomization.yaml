@@ -1,0 +1,13 @@
+# k6 부하 Job (ADR-023). 런마다 scripts/loadtest.sh 가 __RUN_ID__ · __SCENARIO__ 를 채워 적용한다.
+# 네임스페이스 llm-gateway 가 런마다 지워지므로 Job 도 같이 사라진다(이름 고정 `k6`).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources:
+  - job.yaml
+configMapGenerator:
+  - name: k6-scripts
+    files:
+      - k6/scenarios.js
+generatorOptions:
+  disableNameSuffixHash: true
