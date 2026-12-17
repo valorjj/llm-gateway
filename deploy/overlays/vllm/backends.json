@@ -1,0 +1,6 @@
+[
+  {"name": "vllm", "url_env": "VLLM_URL", "model_env": "VLLM_MODEL", "tier": 1, "max_concurrency": 2},
+  {"name": "mock-a", "url": "http://mock-a:8000", "model": "mock-model", "tier": 2, "max_concurrency": 16},
+  {"name": "mock-b", "url": "http://mock-b:8000", "model": "mock-model", "tier": 2, "max_concurrency": 16},
+  {"name": "mock-c", "url": "http://mock-c:8000", "model": "mock-model", "tier": 2, "max_concurrency": 16}
+]

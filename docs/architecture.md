@@ -226,10 +226,10 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 ]
 ```
 
-- 필드: `name`(필수, 유일, `[a-z0-9-]+`) · `url` 또는 `url_env`(둘 중 정확히 하나) · `model`(필수) · `tier`(≥1) · `max_concurrency`(≥1).
+- 필드: `name`(필수, 유일, `[a-z0-9-]+`) · `url` 또는 `url_env`(둘 중 정확히 하나) · `model` 또는 `model_env`(둘 중 정확히 하나) · `tier`(≥1) · `max_concurrency`(≥1).
 - 백엔드의 `max_concurrency` 는 그 서버의 `MOCK_MAX_CONCURRENCY` 이하로 둔다(같으면 429 가 나지 않는다).
 - 워커는 백엔드로 보낼 때 요청의 `model` 을 그 백엔드의 `model` 로 바꾼다.
-- 3단계의 진짜 vLLM 은 `"url_env": "VLLM_URL"` 로 주소를 Secret 에서 온 환경변수로 받는다(주소를 ConfigMap·저장소에 쓰지 않는다).
+- 진짜 vLLM(`overlays/vllm`)은 `"url_env": "VLLM_URL"` · `"model_env": "VLLM_MODEL"` 로 주소와 서빙 이름을 Secret 에서 온 환경변수로 받는다(ADR-020). 값이 비면 오류에 키 이름만 나오고, 값은 오류 · 로그 어디에도 나오지 않는다. 예: `{"name": "vllm", "url_env": "VLLM_URL", "model_env": "VLLM_MODEL", "tier": 1, "max_concurrency": 2}` (`max_concurrency` 2 는 ADR-018 의 동시 2 상한).
 
 ## 9. 지표 (ADR-012, 접두사 `llmgw_`)
 
@@ -264,8 +264,11 @@ deploy/
     worker.yaml             # Deployment(2), BACKENDS 는 ConfigMap 에서
     mock.yaml               # mock-a/b/c Deployment(각 1) + Service
   overlays/
-    local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게
+    local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게. 부하용 — 진짜 vLLM 이 없다
+    vllm/                   # 1.5단계: local 위에 쌓음. BACKENDS 만 vllm(계층1) + mock-a/b/c(계층2)로 바꾸고, 워커에 Secret llm-gateway-vllm 의 VLLM_URL · VLLM_MODEL 을 secretKeyRef 로 주입
 ```
+
+- **오버레이 두 개 (ADR-019):** 진짜 vLLM 은 `vllm` 오버레이에만 있다. `local` 에는 `vllm` · `VLLM_` 가 없어 부하 구성에서 진짜 서버로 요청이 갈 수 없다. `scripts/deploy-local.sh [local|vllm]` 이 배포하고, `vllm` 이면 `.env` 의 `VLLM_URL` · `VLLM_MODEL` 로 Secret 을 만든다(`--from-env-file` 로 읽어 명령줄 인자에도 값이 없음, 매니페스트 파일 없음, 값 출력 없음). Secret 이 없으면 워커 파드가 `CreateContainerConfigError` 가 된다.
 
 - **이미지:** 오버레이는 `llm-gateway:dev` 를 쓴다. OrbStack k8s 는 Mac 의 Docker 이미지 저장소를 그대로 쓰므로 `docker build -t llm-gateway:dev` 후 `kubectl rollout restart` 면 된다(`imagePullPolicy: IfNotPresent`, 레지스트리 없음). 추적 파일을 고치지 않으니 3단계 Argo CD 와 부딪히지 않는다. 3단계에서 CI 가 git 해시 태그로 레지스트리에 올리게 바꾼다. 공유 저장소 동작은 T8 에서 확인했다: `docker build` 한 이미지를 파드가 `Container image "llm-gateway:dev" already present on machine` 로 그대로 쓴다. 단 `USER` 는 숫자(`65532:65532`)여야 한다 — 이름(`nonroot`)이면 `runAsNonRoot` 검증이 `CreateContainerConfigError` 로 실패한다.
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.

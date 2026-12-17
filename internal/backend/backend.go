@@ -1,8 +1,9 @@
 // Package backend describes the LLM backends a worker can call: the BACKENDS
 // configuration, the HTTP call itself and the classification of its outcome.
 //
-// Backend URLs may come from secret environment variables (url_env), so no
-// error or log line produced here ever contains a URL or a host name.
+// Backend URLs and served model names may come from secret environment
+// variables (url_env, model_env), so no error or log line produced here ever
+// contains a URL, a host name or a model name.
 package backend
 
 import (
@@ -24,7 +25,8 @@ type Backend struct {
 	Name           string `json:"name"`
 	URL            string `json:"url,omitempty"`
 	URLEnv         string `json:"url_env,omitempty"`
-	Model          string `json:"model"`
+	Model          string `json:"model,omitempty"`
+	ModelEnv       string `json:"model_env,omitempty"`
 	Tier           int    `json:"tier"`
 	MaxConcurrency int    `json:"max_concurrency"`
 }
@@ -32,7 +34,7 @@ type Backend struct {
 var nameRE = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 // ParseList parses and validates the BACKENDS JSON array. getenv resolves
-// url_env. The returned backends always have URL filled in.
+// url_env and model_env. The returned backends always have URL and Model filled in.
 func ParseList(raw string, getenv func(string) string) ([]Backend, error) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -60,8 +62,19 @@ func ParseList(raw string, getenv func(string) string) ([]Backend, error) {
 			fail("duplicate name %q", b.Name)
 		}
 		seen[b.Name] = true
-		if b.Model == "" {
-			fail("model is required")
+		switch {
+		case b.Model != "" && b.ModelEnv != "":
+			fail("model and model_env are mutually exclusive")
+		case b.Model == "" && b.ModelEnv == "":
+			fail("one of model or model_env is required")
+		case b.ModelEnv != "":
+			// The value is a secret: only the variable name may appear in errors.
+			v := getenv(b.ModelEnv)
+			if v == "" {
+				fail("model_env %s is empty or unset", b.ModelEnv)
+			} else {
+				b.Model = v
+			}
 		}
 		if b.Tier < 1 {
 			fail("tier must be >= 1")

@@ -30,7 +30,10 @@ func TestParseList(t *testing.T) {
 		{"neither", `[{"name":"a","model":"m","tier":1,"max_concurrency":1}]`, nil, "url or url_env"},
 		{"tier 0", `[{"name":"a","url":"http://a","model":"m","tier":0,"max_concurrency":1}]`, nil, "tier"},
 		{"max_concurrency 0", `[{"name":"a","url":"http://a","model":"m","tier":1,"max_concurrency":0}]`, nil, "max_concurrency"},
-		{"missing model", `[{"name":"a","url":"http://a","tier":1,"max_concurrency":1}]`, nil, "model is required"},
+		{"missing model", `[{"name":"a","url":"http://a","tier":1,"max_concurrency":1}]`, nil, "one of model or model_env"},
+		{"ok model_env", `[{"name":"v","url":"http://v","model_env":"VM","tier":1,"max_concurrency":1}]`, map[string]string{"VM": "secret-model"}, ""},
+		{"both model and model_env", `[{"name":"v","url":"http://v","model":"m","model_env":"VM","tier":1,"max_concurrency":1}]`, map[string]string{"VM": "secret-model"}, "model and model_env are mutually exclusive"},
+		{"model_env empty", `[{"name":"v","url":"http://v","model_env":"VM","tier":1,"max_concurrency":1}]`, map[string]string{"VM": ""}, "VM is empty or unset"},
 		{"bad name", `[{"name":"A_b","url":"http://a","model":"m","tier":1,"max_concurrency":1}]`, nil, "name must match"},
 		{"bad json", `[{`, nil, "invalid JSON"},
 		{"unknown field", `[{"name":"a","url":"http://a","model":"m","tier":1,"max_concurency":1}]`, nil, "invalid JSON"},
@@ -54,10 +57,17 @@ func TestParseList(t *testing.T) {
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
 			}
-			if strings.Contains(err.Error(), "secret-host") {
+			if strings.Contains(err.Error(), "secret-host") || strings.Contains(err.Error(), "secret-model") {
 				t.Fatalf("error leaks url_env value: %v", err)
 			}
 		})
+	}
+}
+
+func TestParseListModelEnvResolved(t *testing.T) {
+	got, err := ParseList(`[{"name":"v","url":"http://h:1","model_env":"VM","tier":1,"max_concurrency":1}]`, env(map[string]string{"VM": "served-name"}))
+	if err != nil || got[0].Model != "served-name" {
+		t.Fatalf("got %+v, err %v", got, err)
 	}
 }
 

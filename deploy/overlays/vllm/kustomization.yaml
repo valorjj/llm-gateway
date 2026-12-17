@@ -1,0 +1,33 @@
+# 진짜 vLLM(계층 1) + 모의 서버(계층 2, 폴백). 부하 측정용이 아니다(ADR-018, ADR-019).
+# 주소·서빙 이름은 Secret llm-gateway-vllm(키 VLLM_URL, VLLM_MODEL)에서 온다.
+# Secret 은 scripts/deploy-local.sh vllm 이 .env 로 만든다. 저장소에는 두지 않는다.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+# 모의 서버 구성(지연 등)은 local 을 그대로 물려받고, 백엔드 목록과 워커 Secret 만 바꾼다.
+resources:
+  - ../local
+configMapGenerator:
+  - name: worker-backends
+    behavior: replace
+    files:
+      - backends.json
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                env:
+                  - name: VLLM_URL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_URL}
+                  - name: VLLM_MODEL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_MODEL}
