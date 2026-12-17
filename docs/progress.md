@@ -6,7 +6,8 @@
 - **결과:** vllm 이 먼저 받음(200 · 0.68s) → 동시 3건이면 2건 vllm · 1건 mock-a 로 넘침 → vllm 주소를 닫힌 포트로 바꾸면 순차 10건 모두 200 · mock-a(회로 열림 1, 폴백 5, 5xx 0) → 되돌리면 다시 vllm. 상세는 `docs/sessions/V2.md`.
 - **진짜 vLLM 요청:** V2 5건, 1.5단계 합계 10건. 정리: 네임스페이스 삭제, k8s 끔.
 - **후속 과제:** `scripts/deploy-local.sh` 가 Redis 까지 재시작해 재배포 때 큐 · 회로 상태가 사라진다. 그래서 회로가 스스로 닫히는 회복은 이번에 확인하지 못했다.
-- **다음 할 일:** 위 후속 과제 → 2단계(Prometheus · Grafana → KEDA → k6, 모의 백엔드로만).
+  → 같은 날 고침: 재시작 목록에서 Redis 를 뺌(`bash -n` 통과). 클러스터에서의 확인은 다음 배포 때(`TODO(verify)`).
+- **다음 할 일:** 2단계(Prometheus · Grafana → KEDA → k6, 모의 백엔드로만).
 
 ## 2026-12-17 — 1.5단계: 진짜 vLLM 연결 (T9)
 - **결정:** ADR-018(vLLM 연결을 앞당기되 부하 금지, 진짜 vLLM 에는 연결 확인만), ADR-019(vLLM 은 별도 `overlays/vllm` 에만), ADR-020(`model_env`).

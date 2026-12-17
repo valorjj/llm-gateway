@@ -24,7 +24,10 @@ if [ "$OVERLAY" = vllm ]; then
 fi
 
 kubectl --context "$CTX" apply -k "deploy/overlays/$OVERLAY"
-for d in redis mock-a mock-b mock-c gateway worker; do
+# 같은 태그(llm-gateway:dev)로 다시 빌드한 이미지를 쓰게 우리 이미지의 Deployment 만 재시작한다.
+# Redis 는 공식 이미지라 바뀌지 않고, 재시작하면 대기 중인 큐와 회로 상태가 지워진다(V2 에서 확인).
+# Redis 매니페스트가 바뀌면 apply -k 가 알아서 새 파드를 만든다.
+for d in mock-a mock-b mock-c gateway worker; do
   kubectl --context "$CTX" -n "$NS" rollout restart "deploy/$d"
 done
 for d in redis mock-a mock-b mock-c gateway worker; do
