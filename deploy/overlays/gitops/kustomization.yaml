@@ -7,4 +7,4 @@ resources:
 images:
   - name: llm-gateway
     newName: ghcr.io/valorjj/llm-gateway
-    newTag: 8644bb772168071b3618a4093e291a16051dce8e
+    newTag: b8afa912ecd4f94fee718799d6467c0fc1460816
