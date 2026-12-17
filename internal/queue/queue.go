@@ -241,31 +241,40 @@ func (q *Queue) Reclaim(ctx context.Context, consumer string, minIdle time.Durat
 	return nil, nil
 }
 
-// Lag is the number of entries not yet delivered to the group. When Redis cannot
-// compute it (reported as -1 by go-redis) it falls back to XLEN.
-func (q *Queue) Lag(ctx context.Context) (int64, error) {
+// GroupStats returns the group's lag (entries not yet delivered) and pending
+// (delivered, not yet acknowledged) counts from one XINFO GROUPS. When Redis
+// cannot compute the lag (reported as -1) lag falls back to XLEN, and when
+// there is no stream/group yet whatever is in the stream is waiting.
+func (q *Queue) GroupStats(ctx context.Context) (lag, pending int64, err error) {
 	groups, err := q.rdb.XInfoGroups(ctx, q.stream).Result()
 	if isNoGroup(err) || (err != nil && strings.Contains(err.Error(), "no such key")) {
-		// No stream/group yet: whatever is in the stream is waiting.
 		n, lerr := q.rdb.XLen(ctx, q.stream).Result()
 		if lerr != nil {
-			return 0, fmt.Errorf("queue: xlen: %w", lerr)
+			return 0, 0, fmt.Errorf("queue: xlen: %w", lerr)
 		}
-		return n, nil
+		return n, 0, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("queue: lag: %w", err)
+		return 0, 0, fmt.Errorf("queue: group stats: %w", err)
 	}
 	for _, g := range groups {
 		if g.Name != groupName {
 			continue
 		}
 		if g.Lag >= 0 {
-			return g.Lag, nil
+			return g.Lag, g.Pending, nil
 		}
-		return q.xlenFallback(ctx)
+		n, err := q.xlenFallback(ctx)
+		return n, g.Pending, err
 	}
-	return q.xlenFallback(ctx)
+	n, err := q.xlenFallback(ctx)
+	return n, 0, err
+}
+
+// Lag is the number of entries not yet delivered to the group (see GroupStats).
+func (q *Queue) Lag(ctx context.Context) (int64, error) {
+	lag, _, err := q.GroupStats(ctx)
+	return lag, err
 }
 
 func (q *Queue) xlenFallback(ctx context.Context) (int64, error) {
@@ -283,4 +292,26 @@ func (q *Queue) DeleteConsumer(ctx context.Context, consumer string) (bool, erro
 		return false, fmt.Errorf("queue: delete consumer: %w", err)
 	}
 	return n == 1, nil
+}
+
+// IdleConsumers lists consumers of the group that have no pending entries and
+// have not touched the group for at least minIdle. "Touched" is Redis's idle
+// time (any XREADGROUP/XAUTOCLAIM attempt, including a BLOCK that timed out),
+// not inactive (last successful read): a live consumer polls every second even
+// when the queue is empty, so only consumers whose process is gone are listed.
+func (q *Queue) IdleConsumers(ctx context.Context, minIdle time.Duration) ([]string, error) {
+	cs, err := q.rdb.XInfoConsumers(ctx, q.stream, groupName).Result()
+	if isNoGroup(err) || (err != nil && strings.Contains(err.Error(), "no such key")) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("queue: list consumers: %w", err)
+	}
+	var out []string
+	for _, c := range cs {
+		if c.Pending == 0 && c.Idle >= minIdle {
+			out = append(out, c.Name)
+		}
+	}
+	return out, nil
 }

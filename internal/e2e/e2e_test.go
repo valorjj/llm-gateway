@@ -177,7 +177,7 @@ func (c *cluster) startWorker(name string, shutdownTimeout time.Duration) *worke
 		Concurrency: c.o.workerConc, AttemptTimeout: c.o.attemptTO, MaxAttempts: c.o.maxAttempts,
 		BreakerFailures: c.o.breakerFails, BreakerOpen: c.o.breakerOpen, BreakerWindow: 10 * time.Second,
 		HeartbeatInterval: 100 * time.Millisecond, ClaimMinIdle: 400 * time.Millisecond, MaxDeliveries: 5,
-		ReplyTTL: time.Minute, ShutdownTimeout: shutdownTimeout, Registerer: reg, Logger: quiet,
+		ReplyTTL: time.Minute, ConsumerGCInterval: time.Minute, ConsumerGCIdle: time.Hour, ShutdownTimeout: shutdownTimeout, Registerer: reg, Logger: quiet,
 	})
 	if err != nil {
 		c.t.Fatal(err)

@@ -205,6 +205,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | worker | `BREAKER_FAILURES` / `BREAKER_OPEN` / `BREAKER_WINDOW` | `5` / `10s` / `60s` | |
 | worker | `HEARTBEAT_INTERVAL` / `CLAIM_MIN_IDLE` | `5s` / `15s` | 검증: `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` |
 | worker | `MAX_DELIVERIES` / `REPLY_TTL` | `3` / `60s` | |
+| worker | `CONSUMER_GC_INTERVAL` / `CONSUMER_GC_IDLE` | `1m` / `10m` | 남은 소비자 정리 주기 · 기준(§15.6). 검증: `CONSUMER_GC_IDLE` ≥ 10 × `CLAIM_MIN_IDLE` |
 | worker | `SHUTDOWN_TIMEOUT` | `40s` | 종료 때 진행 중 작업을 기다리는 상한. 넘으면 손을 떼고 회수에 맡긴다 |
 | mockllm | `LISTEN_ADDR` · `MOCK_MODEL` · `MOCK_LATENCY_MS` · `MOCK_LATENCY_JITTER_MS` · `MOCK_PER_TOKEN_MS` · `MOCK_MAX_CONCURRENCY` · `MOCK_FAIL_RATE` · `MOCK_SEED` | `:8000` · `mock-model` · `200` · `50` · `5` · `16` · `0` · `1` | |
 
@@ -212,6 +213,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 
 - `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5s > 시도 하나의 최대 길이.
 - `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` (하트비트를 두 번 놓쳐도 회수되지 않는다).
+- `CONSUMER_GC_IDLE` ≥ 10 × `CLAIM_MIN_IDLE` (살아 있는 소비자는 짧은 주기로 읽으므로 걸리지 않는다).
 - 워커 `terminationGracePeriodSeconds`(45) > `SHUTDOWN_TIMEOUT`(40).
 - 게이트웨이 `terminationGracePeriodSeconds`(75) > `SHUTDOWN_DELAY`(5) + `Shutdown` 상한(`REQUEST_TIMEOUT` + 5s = 65). (T6 리뷰에서 70 → 75 로 바로잡음: 같으면 SIGKILL 과 겹친다.)
 - `REPLY_TTL`(60) ≥ `REQUEST_TIMEOUT` 은 필요 없다(응답 List 는 계속 비워지고, TTL 은 죽은 파드의 List 를 치우는 용도다).
@@ -250,7 +252,8 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_reclaimed_total` | counter | worker |
 | `llmgw_worker_consumers_deleted_total` | counter (남은 소비자 정리, 2단계 · ADR-026) | worker |
 | `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total` · `llmgw_gateway_redis_pool_{total,idle}_conns` | counter / gauge (go-redis `PoolStats`, 2단계 · ADR-025) | gateway |
-| `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (스크랩 때 `XINFO GROUPS`, 2단계 · R2) | gateway |
+| `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (스크랩 때 `XINFO GROUPS`, 1s 타임아웃. 실패하면 그 스크랩에선 값 없음, 2단계 · R2) | gateway |
+| `llmgw_queue_stats_errors_total` | counter (위 읽기 실패 횟수. 실패한 스크랩 다음 스크랩에 보인다) | gateway |
 | `llmgw_worker_inflight` | gauge (처리 중인 작업, 2단계 · R2) | worker |
 | `llmgw_worker_breaker_open{backend}` | gauge (스크랩 때 회로 상태 0/1, 2단계 · R2) | worker |
 | `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge | mockllm |
@@ -416,5 +419,7 @@ deploy/
 
 ### 15.6 남은 소비자 정리 (ADR-026)
 
-회수 루프가 1분마다 `XINFO CONSUMERS` 를 보고, pending 0 이고 10분 이상 조용한 소비자를 `delconsumer.lua`(pending 0 일 때만 지움)로 지운다. 지운 수는 `llmgw_worker_consumers_deleted_total`. 살아 있는 소비자는 최대 1초마다 `XREADGROUP` 을 시도하므로 10분 기준에 걸리지 않는다. `TODO(verify)`: 판단 기준 `idle` · `inactive` 선택, 그리고 `XREADGROUP BLOCK` 중인 소비자를 지웠을 때의 동작(T11 테스트로 확인).
+워커마다 별도 고루틴이 `CONSUMER_GC_INTERVAL`(1분)마다 `XINFO CONSUMERS` 를 보고, pending 0 이고 `CONSUMER_GC_IDLE`(10분) 이상 조용한 소비자를 `delconsumer.lua`(pending 0 일 때만 지움)로 지운다. 자기 파드의 소비자 이름은 건드리지 않는다. 지운 수는 `llmgw_worker_consumers_deleted_total`, 로그에 `consumer` 이름.
 
+- **기준은 `idle`(마지막 접근 이후 시간)이다. `inactive`(마지막 *성공한* 읽기)는 쓰지 않는다.** Redis 7.4 에서 관찰: 빈 큐에서 `XREADGROUP BLOCK` 이 시간 초과만 반복하는 살아 있는 소비자는 `idle` ≈ 1s 이하로 계속 초기화되고 `inactive` 는 -1(성공한 읽기 없음)이다. `inactive` 를 쓰면 일이 없을 뿐인 살아 있는 소비자(와 -1 인 새 소비자)를 지우게 된다. 프로세스가 사라진 소비자만 `idle` 이 계속 커진다.
+- **BLOCK 중 삭제(R2 10번, 확인함):** `XREADGROUP BLOCK` 으로 기다리는 소비자를 `XGROUP DELCONSUMER`(`DeleteConsumer`)로 지운 뒤 작업을 넣으면, 그 블록된 읽기가 작업을 정상으로 받고 소비자는 다시 만들어진다(관찰: 작업 1개, 두 번째 전달 없음, pending 1). 작업 유실 · 이중 처리가 없다. (`TestDeleteConsumerWhileBlocked`)

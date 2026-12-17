@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -135,7 +136,7 @@ func (e *env) opts(mut func(*Options)) Options {
 		Concurrency: 4, AttemptTimeout: 2 * time.Second, MaxAttempts: 3,
 		BreakerFailures: 5, BreakerOpen: 10 * time.Second, BreakerWindow: time.Minute,
 		HeartbeatInterval: 50 * time.Millisecond, ClaimMinIdle: 300 * time.Millisecond,
-		MaxDeliveries: 3, ReplyTTL: time.Minute, ShutdownTimeout: 2 * time.Second,
+		MaxDeliveries: 3, ReplyTTL: time.Minute, ConsumerGCInterval: time.Minute, ConsumerGCIdle: time.Hour, ShutdownTimeout: 2 * time.Second,
 		Registerer: prometheus.NewRegistry(),
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -252,6 +253,8 @@ func metric(t *testing.T, reg *prometheus.Registry, name string, want map[string
 			switch {
 			case m.GetCounter() != nil:
 				sum += m.GetCounter().GetValue()
+			case m.GetGauge() != nil:
+				sum += m.GetGauge().GetValue()
 			case m.GetHistogram() != nil:
 				sum += float64(m.GetHistogram().GetSampleCount())
 			}
@@ -558,5 +561,91 @@ func TestOptionsValidate(t *testing.T) {
 	o := e.opts(func(o *Options) { o.ClaimMinIdle = 100 * time.Millisecond; o.HeartbeatInterval = 50 * time.Millisecond })
 	if _, err := New(o); err == nil || !strings.Contains(err.Error(), "CLAIM_MIN_IDLE") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestOptionsValidateGC(t *testing.T) {
+	e := newEnv(t, 4, ab(200, 200)...)
+	for name, mut := range map[string]func(*Options){
+		"idle < 10 x claim": func(o *Options) { o.ConsumerGCIdle = 9 * o.ClaimMinIdle },
+		"interval zero":     func(o *Options) { o.ConsumerGCInterval = 0 },
+	} {
+		if _, err := New(e.opts(mut)); err == nil || !strings.Contains(err.Error(), "CONSUMER_GC") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+	}
+}
+
+func TestInflightAndBreakerGauges(t *testing.T) {
+	e := newEnv(t, 4, ab(500, 200)...)
+	e.fakes["B"].holdFirst(1)
+	o := e.opts(func(o *Options) { o.BreakerFailures = 1 })
+	e.start(o)
+	if v := metric(t, reg(o), "llmgw_worker_breaker_open", map[string]string{"backend": "A"}); v != 0 {
+		t.Fatalf("breaker_open{A} = %v before any failure", v)
+	}
+	// A fails once (opens the circuit), then B holds the job.
+	ch := e.submit(10 * time.Second)
+	e.fakes["B"].waitEntered(t)
+	if v := metric(t, reg(o), "llmgw_worker_inflight", nil); v != 1 {
+		t.Fatalf("inflight = %v, want 1 while a job is held", v)
+	}
+	if v := metric(t, reg(o), "llmgw_worker_breaker_open", map[string]string{"backend": "A"}); v != 1 {
+		t.Fatalf("breaker_open{A} = %v, want 1", v)
+	}
+	if v := metric(t, reg(o), "llmgw_worker_breaker_open", map[string]string{"backend": "B"}); v != 0 {
+		t.Fatalf("breaker_open{B} = %v, want 0", v)
+	}
+	close(e.fakes["B"].release)
+	if r := e.await(ch); r.Status != 200 {
+		t.Fatalf("reply %+v", r)
+	}
+	redistest.Eventually(t, func() bool {
+		return metric(t, reg(o), "llmgw_worker_inflight", nil) == 0
+	}, 5*time.Second)
+}
+
+// Two ghost consumers (no pending, quiet) are deleted by the cleanup loop; the
+// worker's own consumers stay.
+func TestConsumerGC(t *testing.T) {
+	e := newEnv(t, 4, ab(200, 200)...)
+	ctx := context.Background()
+	stream := e.prefix + "jobs"
+	if err := e.q.EnsureGroup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"ghost-1", "ghost-2"} {
+		if err := e.rdb.XGroupCreateConsumer(ctx, stream, "workers", n).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	o := e.opts(func(o *Options) {
+		o.Concurrency = 1
+		o.HeartbeatInterval = 20 * time.Millisecond
+		o.ClaimMinIdle = 100 * time.Millisecond
+		o.ConsumerGCInterval = 50 * time.Millisecond
+		o.ConsumerGCIdle = time.Second
+	})
+	e.start(o)
+	names := func() []string {
+		cs, err := e.rdb.XInfoConsumers(ctx, stream, "workers").Result()
+		if err != nil {
+			return nil
+		}
+		var out []string
+		for _, c := range cs {
+			out = append(out, c.Name)
+		}
+		return out
+	}
+	redistest.Eventually(t, func() bool {
+		return metric(t, reg(o), "llmgw_worker_consumers_deleted_total", nil) >= 2
+	}, 10*time.Second)
+	got := names()
+	if slices.Contains(got, "ghost-1") || slices.Contains(got, "ghost-2") || !slices.Contains(got, "w1-0") {
+		t.Fatalf("consumers = %v", got)
+	}
+	if v := metric(t, reg(o), "llmgw_worker_consumers_deleted_total", nil); v != 2 {
+		t.Fatalf("deleted = %v, want 2 (own consumers must stay)", v)
 	}
 }

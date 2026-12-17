@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"time"
 
@@ -51,6 +52,11 @@ type Options struct {
 	MaxDeliveries     int64
 	ReplyTTL          time.Duration
 
+	// Leftover-consumer cleanup (architecture.md §15.6): every ConsumerGCInterval
+	// consumers with nothing pending and quiet for ConsumerGCIdle are deleted.
+	ConsumerGCInterval time.Duration
+	ConsumerGCIdle     time.Duration
+
 	// ShutdownTimeout bounds how long Run waits for in-flight jobs after its
 	// context is cancelled. 0 abandons them at once (tests use it to imitate a
 	// dead worker); abandoned jobs are left for the reclaim loop of another pod.
@@ -84,6 +90,8 @@ func (o *Options) Validate() error {
 	chk(o.ClaimMinIdle >= 3*o.HeartbeatInterval, "CLAIM_MIN_IDLE must be >= 3 x HEARTBEAT_INTERVAL")
 	chk(o.MaxDeliveries >= 1, "MAX_DELIVERIES must be >= 1")
 	chk(o.ReplyTTL > 0, "REPLY_TTL must be > 0")
+	chk(o.ConsumerGCInterval > 0, "CONSUMER_GC_INTERVAL must be > 0")
+	chk(o.ConsumerGCIdle >= 10*o.ClaimMinIdle, "CONSUMER_GC_IDLE must be >= 10 x CLAIM_MIN_IDLE")
 	chk(o.ShutdownTimeout >= 0, "SHUTDOWN_TIMEOUT must be >= 0")
 	return errors.Join(errs...)
 }
@@ -97,6 +105,8 @@ type metrics struct {
 	fallbacks     *prometheus.CounterVec
 	breakerOpened *prometheus.CounterVec
 	reclaimed     prometheus.Counter
+	consDeleted   prometheus.Counter
+	inflight      prometheus.Gauge
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -113,9 +123,11 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		fallbacks:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_fallbacks_total", Help: "Retries on another backend."}, []string{"from", "to"}),
 		breakerOpened: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_breaker_opened_total", Help: "Circuit breaker openings caused by this worker."}, []string{"backend"}),
 		reclaimed:     prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_reclaimed_total", Help: "Jobs taken over from dead workers."}),
+		consDeleted:   prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_consumers_deleted_total", Help: "Leftover empty consumers removed."}),
+		inflight:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "llmgw_worker_inflight", Help: "Jobs being processed now."}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed)
+		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed, m.consDeleted, m.inflight)
 	}
 	return m
 }
@@ -166,6 +178,10 @@ func New(o Options) (*Worker, error) {
 		w.cands = append(w.cands, slots.Candidate{Name: b.Name, Tier: b.Tier, Limit: b.MaxConcurrency})
 		w.byName[b.Name] = b
 	}
+	if o.Registerer != nil {
+		o.Registerer.MustRegister(&breakerCollector{br: w.br, names: w.names,
+			desc: prometheus.NewDesc("llmgw_worker_breaker_open", "1 while the backend's circuit is open.", []string{"backend"}, nil)})
+	}
 	return w, nil
 }
 
@@ -196,6 +212,11 @@ func (w *Worker) Run(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		w.reclaimLoop(ctx, workCtx, reclaimName)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.gcLoop(ctx, consumers)
 	}()
 	done := make(chan struct{})
 	go func() { wg.Wait(); close(done) }()
@@ -357,6 +378,8 @@ const (
 
 // process handles one delivered job from the heartbeat start to Done.
 func (w *Worker) process(ctx context.Context, consumer string, d *queue.Delivery) {
+	w.m.inflight.Inc()
+	defer w.m.inflight.Dec()
 	jobCtx, cancel := context.WithCancel(ctx)
 	hbDone := make(chan struct{})
 	go func() {
@@ -553,5 +576,73 @@ func (w *Worker) fail(ctx context.Context, name string) {
 	if opened {
 		w.m.breakerOpened.WithLabelValues(name).Inc()
 		w.log.Warn("circuit opened", "backend", name)
+	}
+}
+
+// gcLoop periodically removes leftover consumers (§15.6). Run starts it with
+// the names this worker owns, which are never touched.
+func (w *Worker) gcLoop(ctx context.Context, own []string) {
+	t := time.NewTicker(w.o.ConsumerGCInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			w.gcOnce(ctx, own)
+		}
+	}
+}
+
+func (w *Worker) gcOnce(ctx context.Context, own []string) {
+	c, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	names, err := w.q.IdleConsumers(c, w.o.ConsumerGCIdle)
+	if err != nil {
+		if ctx.Err() == nil {
+			w.log.Warn("list idle consumers failed", "error", err)
+		}
+		return
+	}
+	for _, n := range names {
+		if slices.Contains(own, n) {
+			continue
+		}
+		ok, err := w.q.DeleteConsumer(c, n)
+		if err != nil {
+			if ctx.Err() == nil {
+				w.log.Warn("delete leftover consumer failed", "consumer", n, "error", err)
+			}
+			continue
+		}
+		if ok {
+			w.m.consDeleted.Inc()
+			w.log.Info("deleted leftover consumer", "consumer", n)
+		}
+	}
+}
+
+// breakerCollector reads circuit state at scrape time; on failure it emits nothing.
+type breakerCollector struct {
+	br    *breaker.Breaker
+	names []string
+	desc  *prometheus.Desc
+}
+
+func (c *breakerCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c *breakerCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	open, err := c.br.Open(ctx, c.names)
+	if err != nil {
+		return
+	}
+	for _, n := range c.names {
+		v := 0.0
+		if open[n] {
+			v = 1
+		}
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, v, n)
 	}
 }

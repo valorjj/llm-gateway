@@ -92,6 +92,7 @@ func run() error {
 
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	reg.MustRegister(gateway.NewRedisPoolCollector(rdb))
 	disp := reply.NewDispatcher(rdb, keyPrefix, s.gw.PodName, reg)
 	g := gateway.New(s.gw, queue.New(rdb, keyPrefix), disp, reg, log)
 

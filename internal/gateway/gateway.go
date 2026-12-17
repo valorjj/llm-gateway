@@ -66,7 +66,7 @@ func New(cfg Config, q *queue.Queue, disp *reply.Dispatcher, reg *prometheus.Reg
 		}, []string{"code"}),
 		duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name: "llmgw_gateway_request_duration_seconds", Help: "Chat request duration by HTTP status code.",
-			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 20, 40, 60, 120},
+			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 3, 4, 5, 6, 8, 10, 20, 40, 60, 120},
 		}, []string{"code"}),
 		rejected: prometheus.NewCounter(prometheus.CounterOpts{
 			Name: "llmgw_gateway_queue_rejected_total", Help: "Requests rejected with 429 because the queue was full.",
@@ -75,7 +75,10 @@ func New(cfg Config, q *queue.Queue, disp *reply.Dispatcher, reg *prometheus.Reg
 			Name: "llmgw_gateway_inflight", Help: "Chat requests currently waiting for a reply.",
 		}),
 	}
-	reg.MustRegister(g.requests, g.duration, g.rejected, g.inflight)
+	statsErrs := prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "llmgw_queue_stats_errors_total", Help: "Scrapes where the queue lag/pending could not be read.",
+	})
+	reg.MustRegister(g.requests, g.duration, g.rejected, g.inflight, statsErrs, newQueueCollector(q, statsErrs))
 	return g
 }
 

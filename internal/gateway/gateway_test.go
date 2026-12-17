@@ -578,3 +578,58 @@ func TestServeShutdownOrder(t *testing.T) {
 		t.Fatal("server still accepting after Serve returned")
 	}
 }
+
+func scrape(t *testing.T, e *env) (string, time.Duration) {
+	t.Helper()
+	start := time.Now()
+	resp, err := http.Get(e.srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return string(b), time.Since(start)
+}
+
+func TestQueueAndPoolMetrics(t *testing.T) {
+	e := newEnv(t, true)
+	e.reg.MustRegister(NewRedisPoolCollector(e.gwRdb))
+	if err := e.q.Enqueue(context.Background(), queue.Job{ID: "x", ReplyTo: "p", DeadlineMS: 1, EnqueuedMS: 1, Body: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.q.Read(context.Background(), "w", time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.q.Enqueue(context.Background(), queue.Job{ID: "y", ReplyTo: "p", DeadlineMS: 1, EnqueuedMS: 1, Body: []byte("{}")}); err != nil {
+		t.Fatal(err)
+	}
+	e.post(`{`, nil)
+	out, _ := scrape(t, e)
+	for _, n := range []string{
+		"llmgw_queue_lag 1", "llmgw_queue_pending 1",
+		"llmgw_gateway_redis_pool_hits_total", "llmgw_gateway_redis_pool_misses_total", "llmgw_gateway_redis_pool_timeouts_total",
+		"llmgw_gateway_redis_pool_total_conns", "llmgw_gateway_redis_pool_idle_conns",
+		`le="3"`, `le="4"`, `le="6"`, `le="8"`,
+	} {
+		if !strings.Contains(out, n) {
+			t.Errorf("metrics missing %s", n)
+		}
+	}
+}
+
+func TestQueueGaugesOmittedWhenRedisDown(t *testing.T) {
+	e := newEnv(t, true)
+	_ = e.gwRdb.Close()
+	scrape(t, e) // the failure is counted during this scrape and visible in the next
+	out, took := scrape(t, e)
+	if strings.Contains(out, "llmgw_queue_lag ") || strings.Contains(out, "llmgw_queue_pending ") {
+		t.Error("queue gauges should be omitted when Redis is unreachable")
+	}
+	// Gather runs collectors concurrently, so the count seen is 1 or 2 here; 0 is the bug.
+	if !regexp.MustCompile(`llmgw_queue_stats_errors_total [12]\n`).MatchString(out) {
+		t.Errorf("error counter not incremented:\n%s", out)
+	}
+	if took > 1500*time.Millisecond {
+		t.Errorf("scrape took %v", took)
+	}
+}

@@ -328,3 +328,101 @@ func TestBadEntryIsDropped(t *testing.T) {
 		t.Fatalf("pending %v %v, want 0", p, err)
 	}
 }
+
+func TestGroupStats(t *testing.T) {
+	ctx := context.Background()
+	q, _ := setup(t)
+	enqueue(t, q, "a", "b", "c")
+	d := mustRead(t, q, "A")
+	check := func(wantLag, wantPend int64) {
+		t.Helper()
+		lag, pend, err := q.GroupStats(ctx)
+		if err != nil || lag != wantLag || pend != wantPend {
+			t.Fatalf("stats = (%d, %d, %v), want (%d, %d)", lag, pend, err, wantLag, wantPend)
+		}
+	}
+	check(2, 1)
+	if err := q.Done(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 0)
+}
+
+func TestIdleConsumers(t *testing.T) {
+	ctx := context.Background()
+	q, _ := setup(t)
+	enqueue(t, q, "a", "b")
+	mustRead(t, q, "A") // stays pending
+	db := mustRead(t, q, "B")
+	if err := q.Done(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	// C keeps touching the group (an empty BLOCK read counts) so it is never idle.
+	redistest.Eventually(t, func() bool {
+		if _, err := q.Read(ctx, "C", 5*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		got, err := q.IdleConsumers(ctx, 300*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(got) == 1 && got[0] == "B"
+	}, 5*time.Second)
+}
+
+// R2 #10: deleting a consumer that is blocked in XREADGROUP BLOCK. The result
+// is logged; the assertion is that the next job is delivered exactly once.
+func TestDeleteConsumerWhileBlocked(t *testing.T) {
+	ctx := context.Background()
+	q, rdb := setup(t)
+	type res struct {
+		d   *Delivery
+		err error
+	}
+	xc := make(chan res, 1)
+	go func() {
+		d, err := q.Read(ctx, "X", 3*time.Second)
+		xc <- res{d, err}
+	}()
+	has := func() bool {
+		cs, _ := rdb.XInfoConsumers(ctx, q.stream, groupName).Result()
+		for _, c := range cs {
+			if c.Name == "X" {
+				return true
+			}
+		}
+		return false
+	}
+	redistest.Eventually(t, has, 5*time.Second)
+	ok, err := q.DeleteConsumer(ctx, "X")
+	if err != nil || !ok {
+		t.Fatalf("delete: ok=%v err=%v", ok, err)
+	}
+	enqueue(t, q, "after-delete")
+	r := <-xc
+	if r.err != nil {
+		t.Fatalf("blocked read failed: %v", r.err)
+	}
+	var d *Delivery
+	if r.d != nil {
+		t.Logf("X's blocked read still received the job (consumer recreated: %v)", has())
+		d = r.d
+	} else {
+		t.Log("X's blocked read returned nothing; the job is left for the next read")
+		d = mustRead(t, q, "Y")
+	}
+	if d.Job.ID != "after-delete" {
+		t.Fatalf("job = %q", d.Job.ID)
+	}
+	// exactly once: nobody else can get it, and it is pending for one consumer.
+	if again, err := q.Read(ctx, "Z", 100*time.Millisecond); err != nil || again != nil {
+		t.Fatalf("second delivery: %v %v", again, err)
+	}
+	lag, pend, _ := q.GroupStats(ctx)
+	if lag != 0 || pend != 1 {
+		t.Fatalf("stats lag=%d pending=%d, want 0 and 1", lag, pend)
+	}
+	if err := q.Done(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+}

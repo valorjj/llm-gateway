@@ -55,6 +55,8 @@ func load() (settings, error) {
 	o.ClaimMinIdle = l.Duration("CLAIM_MIN_IDLE", 15*time.Second)
 	o.MaxDeliveries = int64(l.Int("MAX_DELIVERIES", 3))
 	o.ReplyTTL = l.Duration("REPLY_TTL", 60*time.Second)
+	o.ConsumerGCInterval = l.Duration("CONSUMER_GC_INTERVAL", time.Minute)
+	o.ConsumerGCIdle = l.Duration("CONSUMER_GC_IDLE", 10*time.Minute)
 	o.ShutdownTimeout = l.Duration("SHUTDOWN_TIMEOUT", 40*time.Second)
 	if o.PodName == "" {
 		l.Errorf("POD_NAME: empty and hostname unavailable")
