@@ -1,0 +1,74 @@
+# 부하 측정용 Prometheus 설정 (ADR-021). 노드 이름 · IP 는 라벨로 남기지 않는다(캡처 · 공개 저장소 규칙).
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  # ① 게이트웨이 · 워커 · 모의 서버 파드의 /metrics (포트는 컨테이너 포트 이름으로 고름: http | metrics)
+  - job_name: llm-gateway
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [llm-gateway]
+    metrics_path: /metrics
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        regex: gateway|worker|mock-a|mock-b|mock-c
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_name]
+        regex: http|metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        target_label: app
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      # instance 가 파드 IP 가 되지 않게 파드 이름으로 바꾼다
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance
+
+  # ② kubelet 리소스 지표(/metrics/resource): 컨테이너 CPU · 메모리, 노드 전체 CPU · 메모리(node_*).
+  # OrbStack 의 kubelet 은 /metrics/cadvisor 에 machine_* 만 내고 container_* 가 없어서(실측) 리소스 엔드포인트를 쓴다.
+  - job_name: kubelet-resource
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    authorization:
+      credentials_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - target_label: __address__
+        replacement: kubernetes.default.svc:443
+      - source_labels: [__meta_kubernetes_node_name]
+        regex: (.+)
+        target_label: __metrics_path__
+        replacement: /api/v1/nodes/$1/proxy/metrics/resource
+      # 노드 이름 · IP 를 남기지 않는다
+      - target_label: instance
+        replacement: node
+    metric_relabel_configs:
+      # 이 프로젝트 · 관측 스택 · KEDA 컨테이너와 노드 전체(node_*, namespace 없음)만 남긴다.
+      - source_labels: [__name__, namespace]
+        regex: node_.*;|.*;(llm-gateway|llm-gateway-mon|keda)
+        action: keep
+
+  # ③ KEDA 오퍼레이터 지표(keda_scaler_metrics_value 등). 네임스페이스 keda 가 없으면 대상 0 — 오류 아님.
+  # TODO(verify): 오퍼레이터 지표 포트 8080 · 라벨은 T12 에서 KEDA 를 설치한 뒤 확인한다.
+  - job_name: keda
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [keda]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        regex: keda-operator
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_container_port_number]
+        regex: "8080"
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        target_label: app
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: instance

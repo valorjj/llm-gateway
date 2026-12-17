@@ -364,8 +364,10 @@ deploy/
 ### 15.2 관측 (ADR-021)
 
 - **네임스페이스:** 관측 스택은 `llm-gateway-mon` 에 따로 둔다. 런마다 `llm-gateway` 를 지우고 새로 올려도(15.5) 시계열이 이어진다.
-- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`, 메모리 한도 512Mi. 대상: 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics`, kubelet cAdvisor(컨테이너 CPU · 메모리, 노드 전체 CPU — ClusterRole 로 노드 프록시 읽기), KEDA 오퍼레이터 지표. k6 결과용 remote write 수신을 켠다. Service 는 ClusterIP.
-- **Grafana:** 데이터소스 · 대시보드 JSON 은 프로비저닝. 익명 Viewer 만, 로그인 폼 끔. 관리자 비밀번호는 설치 스크립트가 무작위로 만들어 Secret 에 넣는다(저장소 · 출력에 없음). 메모리 한도 256Mi, Service 는 ClusterIP, port-forward 로만 연다(§11: 19090 · 13000). 화면을 캡처해 문서에 쓸 때는 노드 이름 · IP 가 안 보이는지 확인한다.
+- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`, 메모리 한도 512Mi. 대상: 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics`, kubelet 리소스 지표 `/metrics/resource`(컨테이너 CPU · 메모리 `container_*`, 노드 전체 `node_cpu_usage_seconds_total` · `node_memory_working_set_bytes` — ClusterRole 로 노드 프록시 읽기. OrbStack 의 `/metrics/cadvisor` 는 `machine_*` 만 내고 `container_*` 가 없어서 리소스 엔드포인트를 쓴다, T10 실측), KEDA 오퍼레이터 지표. k6 결과용 remote write 수신을 켠다. Service 는 ClusterIP.
+- **Grafana:** 데이터소스 · 대시보드 JSON 은 프로비저닝. 익명 Viewer 만, 로그인 폼 끔. 관리자 비밀번호는 설치 스크립트가 무작위로 만들어 Secret 에 넣는다(저장소 · 출력에 없음). 메모리 한도 512Mi(256Mi 에서는 13.x 가 기동 중 OOMKilled, 기동 뒤 실측 약 440Mi 라 여유가 작다), Service 는 ClusterIP, port-forward 로만 연다(§11: 19090 · 13000). 화면을 캡처해 문서에 쓸 때는 노드 이름 · IP 가 안 보이는지 확인한다.
+- **파일과 설치:** `deploy/monitoring/`(`prometheus.yaml` · `grafana.yaml` · `config/*`(ConfigMap 으로 생성, 내용이 바뀌면 이름 해시가 바뀌어 파드가 다시 뜬다) · `dashboards/llm-gateway.json`, uid `llm-gateway`, 데이터소스 uid `prom`). `scripts/monitoring.sh up|down|forward`. 이미지는 태그 + 다이제스트 고정: Prometheus `v3.17.0`, Grafana `13.3.3`. kubelet 리소스 지표는 `llm-gateway` · `llm-gateway-mon` · `keda` 네임스페이스와 노드 전체(`node_*`)만 남긴다(시리즈 수 절약, 실측 약 600 시리즈). 지표는 kubelet 이 10~15s 마다 갱신하므로 CPU 패널은 30s 창으로 rate 를 낸다. 모든 대상에서 `instance` 는 파드 이름 또는 `node` 로 바꿔 IP · 노드 이름을 남기지 않는다.
+- **k6 지표 이름(공식 문서):** remote write 출력은 Counter → `k6_*_total`(`k6_http_reqs_total` · `k6_dropped_iterations_total`), Trend → `K6_PROMETHEUS_RW_TREND_STATS` 의 통계마다 `k6_http_req_duration_p95` 꼴. 대시보드는 `testid` 라벨로 런을 고르므로 T13 이 k6 에 `K6_PROMETHEUS_RW_LABELS=testid=<run_id>` 를 준다.
 - **새 지표(§9 에 추가):** `llmgw_queue_lag` · `llmgw_queue_pending`(게이트웨이가 스크랩 때 `XINFO GROUPS` 로 읽는 게이지, 1s 타임아웃), `llmgw_worker_inflight`(워커가 처리 중인 작업), `llmgw_worker_breaker_open{backend}`(스크랩 때 회로 상태), 게이트웨이 Redis 풀 통계(ADR-025). 게이트웨이 지연 히스토그램 버킷에 3 · 4 · 6 · 8s 를 더한다(판정 기준 경계).
 - **대시보드 한 장 (한 시간축):** ① k6 도착률 · 200 · 429 · 5xx · dropped ② 게이트웨이 p50 · p95 · p99(히스토그램) ③ lag · pending · 워커 파드 수(`count(up{app="worker"} == 1)` — 종료 중인 파드도 잠깐 세는 근사) ④ 워커 CPU · 노드 CPU ⑤ 백엔드별 처리량 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀.
 - **메모리 예산:** 관측 · KEDA · metrics-server · k6 를 합쳐 1.5~2.5GiB 늘어난다(R2 추정). 부하가 끝나면 모두 내린다.
@@ -405,7 +407,7 @@ deploy/
 | L4 장애 중 부하 | 12 rps 6분, 2분째 mock-a `fail_rate=1` · 4분째 해제(k6 가 시간에 맞춰 mock-a admin 호출) | KEDA | 폴백 · 회로 · 회복이 부하 중에도 5xx 없이. mock-a 없을 때 천장 ≈ 16 rps 라 12 rps 로 둔다 |
 | L5 오래 버티기 | 15 rps 20분 | KEDA | 출렁임 없이 워커 수가 안정되는가(R2 1번) |
 
-**판정 기준 (부하 전에 고정, ADR-024). 판정은 게이트웨이 히스토그램을 PromQL 로 구간 전체에 대해 계산하고(`histogram_quantile(0.95, sum by (le) (increase(...[구간])))`), k6 끝 요약으로 교차 확인한다.**
+**판정 기준 (부하 전에 고정, ADR-024). 판정은 게이트웨이 히스토그램을 PromQL 로 구간 전체에 대해 계산하고(`histogram_quantile(0.95, sum by (le) (increase(...[구간])))`), k6 끝 요약으로 교차 확인한다.** 버킷 라벨은 `le="4.0"` 꼴로 노출된다(T10 실측). 노드 CPU 사용률은 `rate(node_cpu_usage_seconds_total[30s]) / <노드 코어 수>`.
 
 0. **전제(아니면 그 런은 무효):** k6 `dropped_iterations` 0, 노드 CPU 85% 초과가 30초 이상 이어지지 않음.
 1. **천장 아래(≤ 20 rps), KEDA, 확장이 끝난 구간(단계 시작 60초 뒤부터):** 5xx 0.1% 미만, 429 0, 수용된 요청 p95 ≤ 4s · p99 ≤ 6s.

@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — T10 관측 스택
+- **한 일:** Prometheus · Grafana 직접 매니페스트(`llm-gateway-mon`), 대시보드 한 장, `scripts/monitoring.sh`. Grafana 한도 512Mi, 컨테이너 지표는 kubelet `/metrics/resource`(OrbStack cAdvisor 에 `container_*` 없음). 상세는 `docs/sessions/T10.md`.
+- **검증 결과:** 타깃 8개 up, T11 새 지표 값 확인, remote write 수신 400, Grafana 200 · 데이터소스 OK, 라벨에 IP 0. 관측 스택 메모리 약 500Mi.
+- **다음 할 일:** T12 KEDA · metrics-server · load 오버레이(k8s 켜 둠, 네임스페이스는 지움).
+
 ## 2026-12-17 — T11 Go 지표 보강 · 남은 소비자 정리
 - **한 일:** 큐 lag · pending 게이지, Redis 풀 통계, 버킷 3 · 4 · 6 · 8s, 워커 inflight · 회로 상태, 남은 소비자 정리(ADR-026, 기준 `idle`). 상세는 `docs/sessions/T11.md`.
 - **검증 결과:** 메인 재실행 `go test -race -count=1 ./...` 전부 ok, `go vet` · `gofmt` 깨끗.
