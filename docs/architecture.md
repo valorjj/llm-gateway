@@ -477,5 +477,6 @@ flowchart LR
 ### 16.2 GitOps 배포 (Argo CD)
 - `deploy/overlays/gitops/`: `overlays/local`(모의 서버만) 위에 이미지만 `ghcr.io/<저장소>` 로 바꾼다. 진짜 vLLM · 부하 구성은 Argo CD 로 배포하지 않는다(Secret 을 git 에 둘 수 없고, 부하는 측정 때만).
 - `deploy/argocd/application.yaml`: 저장소 `main` 의 `deploy/overlays/gitops` 를 `llm-gateway` 네임스페이스로. 자동 동기화 · `prune` · `selfHeal`.
-- `scripts/argocd.sh up | down | ui`: 버전 고정 설치(ADR-033, dex · notifications 0개) → Application 적용 / 삭제 / 18443 port-forward. 확인할 때만 켠다.
+- `deploy/addons/argocd/`: 공식 `install.yaml` v3.6.7 원본(`v3.6.7.yaml`) + `kustomization.yaml`(namespace `argocd`, dex · notifications `replicas: 0` 패치). CRD 가 커서 `server-side apply` 로 적용한다.
+- `scripts/argocd.sh up | down | ui`: `up` 은 설치 → 준비 대기 → Application 적용. `down` 은 Application · `llm-gateway` 네임스페이스 → `argocd` 네임스페이스 → CRD · ClusterRole 순으로 지운다. `ui` 는 18443 port-forward 와 초기 admin 비밀번호를 얻는 명령만 안내한다(값은 출력하지 않음). 확인할 때만 켠다. 켜 둔 Argo CD 파드 메모리 합계는 약 250 ~ 320Mi(T15 두 번 측정).
 - **로컬 배포와 같이 쓰지 않는다:** Argo CD 가 켜져 있으면 `selfHeal` 이 `deploy-local.sh` 의 변경을 되돌린다. 부하 측정 · vLLM 연결 때는 `argocd.sh down` 뒤에 `deploy-local.sh` 를 쓴다.

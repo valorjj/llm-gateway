@@ -356,7 +356,7 @@ R2 설계 리뷰(끝남, ADR-028)
 
 ## 3단계 태스크 (설계: architecture §16, ADR-031 ~ 033)
 
-순서: T14 → (메인: 푸시 승인, 사용자: GHCR 패키지 공개 전환) → T15 → D1. T15 의 설치 · 스크립트 부분은 T14 와 파일이 겹치지 않아 먼저 해도 되지만, 끝-끝 확인은 T14 가 푸시된 뒤다.
+순서: T14 → (메인: 푸시 승인. GHCR 공개 전환은 필요 없었다) → T15 → D1. T15 의 설치 · 스크립트 부분은 T14 와 파일이 겹치지 않아 먼저 해도 되지만, 끝-끝 확인은 T14 가 푸시된 뒤다.
 
 ### T14 GitHub Actions CI · 다중 아키텍처 이미지 · 태그 커밋
 - **목표:** §16.1 그대로. `main` 푸시 한 번으로 테스트 → GHCR 이미지 → gitops 오버레이 태그 커밋이 이어진다.
@@ -372,7 +372,7 @@ R2 설계 리뷰(끝남, ADR-028)
   5. 실제 GitHub 실행은 메인이 푸시 승인을 받은 뒤 확인한다(서브는 푸시하지 않음).
 - **범위 밖:** Argo CD, README.
 
-### T15 Argo CD 설치 · Application · 스크립트
+### T15 Argo CD 설치 · Application · 스크립트 — 끝 (기록: `docs/sessions/T15.md`)
 - **목표:** §16.2 그대로. `scripts/argocd.sh up` 한 줄로 Argo CD 가 GitHub `main` 의 gitops 오버레이를 동기화해 GHCR 이미지로 앱이 뜬다.
 - **만들 것:** `deploy/addons/argocd/<버전>.yaml`(공식 `install.yaml` 그대로, 버전 고정 규칙), 필요하면 같은 폴더의 `kustomization.yaml`(dex · notifications `replicas: 0` 패치, 원본은 그대로), `deploy/argocd/application.yaml`, `scripts/argocd.sh up|down|ui`.
 - **고칠 것:** architecture §16.2(다른 점), §11(18443 이 실제와 다르면).
