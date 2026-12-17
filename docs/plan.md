@@ -229,22 +229,119 @@
 ### 순서와 병렬
 
 ```
-R2 설계 리뷰 → 명세 확정
-  → {T10 관측 스택 + 게이트웨이 풀 지표, T11 남은 소비자 정리}   (병렬: 파일 안 겹침)
-  → T12 KEDA · metrics-server 설치 + load 오버레이 + 런 격리 스크립트
-  → T13 k6 Job · 시나리오 L1~L4 · 실행 스크립트
+R2 설계 리뷰(끝남, ADR-028)
+  → {T10 관측 스택 매니페스트 · 대시보드, T11 Go 지표 · 남은 소비자 정리}   (병렬: T10 은 deploy/monitoring · scripts, T11 은 Go 만)
+  → T12 KEDA · metrics-server 설치 + load 오버레이 4구성
+  → T13 k6 Job · 시나리오 L1~L5 · 런 스크립트
   → V3 L1 · L2 를 구성별로 (기준선 · 비교)
   → V4 L3 · L4 · L5 를 KEDA 에서 (천장 · 장애 · 오래 버티기)
   → 결과 정리(§13 숫자 보강, progress, 세션 기록)
 ```
 
 - 부하 대상은 모의 백엔드만(ADR-018). 클러스터 · 관측 스택은 V 가 끝나면 내린다(상시 규칙 9).
-- R2 리뷰 반영 완료(ADR-028, architecture §15 개정, `docs/sessions/R2.md`). 태스크별 상세 명세(대상 파일 · 검증 조건)는 다음에 여기에 쓴다.
+- R2 리뷰 반영 완료(ADR-028, architecture §15 개정, `docs/sessions/R2.md`).
+- **버전 고정 규칙(T10 · T12 · T13):** 이미지 · 릴리스 YAML 은 태그(가능하면 다이제스트까지)를 고정한다. 고른 버전과 그 버전이 k8s v1.36 을 지원한다는 근거(릴리스 노트 · 호환 표 링크)를 보고에 적고, 메인이 ADR-022 의 `TODO(verify)` 를 닫는다. `latest` 금지.
+- **설치물 내려받기:** 공식 릴리스 URL 에서 `curl` 로 받아 `deploy/addons/<이름>/<버전>.yaml` 로 저장소에 넣는다(재현 · 리뷰 가능). 실행 중 원격 URL 을 바로 `apply` 하지 않는다.
 
 ### R2 2단계 설계 리뷰 (읽기 전용) — 끝남
 - **대상:** architecture §15 · §9 · §11 · §13 · §14, ADR-021 ~ 027, 그리고 지금 코드(`internal/worker` · `internal/queue` · `internal/gateway` · `deploy/**`).
 - **볼 것:** 판정 기준의 숫자가 보정 지연 · 용량 계산과 맞는가, KEDA lagCount 와 "여유 있을 때만 읽기"(§3.2)가 맞물리는가(lag 가 확장을 부르는데 읽기 경쟁 · pending 대기가 숫자를 흐리지 않는가), 축소 때 우아한 종료 · 회수와의 상호작용, CPU HPA 비교가 공정한가, 같은 기계에서의 부하 발생기 간섭, 메모리 예산, 빠진 지표, 소비자 정리의 경쟁 조건.
 - **보고:** 지적마다 심각도 · 근거(파일 · 절) · 제안. 고치지 않는다.
+
+### T10 관측 스택 매니페스트 · 대시보드 (`deploy/monitoring`)
+
+- **선행:** 없음(T11 과 병렬). 새 지표 이름은 architecture §9 · §15.2 를 기준으로 쓰고, 값이 들어오는 확인은 T11 이 합쳐진 뒤 T12 에서 한다.
+- **목표:** §15.2 의 Prometheus 1 · Grafana 1 을 별도 네임스페이스에 직접 매니페스트로 올리고, 판정 기준을 볼 대시보드 한 장을 프로비저닝한다(ADR-021).
+- **만들 것:**
+  - `deploy/monitoring/kustomization.yaml`(namespace `llm-gateway-mon`), `namespace.yaml`, `prometheus.yaml`(ServiceAccount · ClusterRole(pods · nodes · nodes/proxy · nodes/metrics 읽기) · ClusterRoleBinding · ConfigMap(설정) · Deployment · Service ClusterIP), `grafana.yaml`(Deployment · Service ClusterIP · 프로비저닝 ConfigMap: 데이터소스, 대시보드 공급자), `dashboards/llm-gateway.json`(configMapGenerator 로 넣음).
+  - `scripts/monitoring.sh up|down|forward`: `up` = Grafana 관리자 비밀번호를 무작위로 만들어 Secret `grafana-admin` 을 `--dry-run=client -o yaml | kubectl apply -f -` 로 넣고(이미 있으면 그대로, 값 출력 안 함) `kubectl apply -k deploy/monitoring` → `rollout status`. `down` = 네임스페이스 삭제. `forward` = `svc/prometheus` 19090:9090, `svc/grafana` 13000:3000 port-forward(백그라운드, 끝낼 때 같이 정리).
+  - architecture §11 포트 표 · §15.2 를 실제와 맞게 고친다(바뀐 게 있으면).
+- **입출력 · 설정:**
+  - Prometheus: 스크랩 5s · 평가 5s, `--storage.tsdb.retention.time=2d`, `--web.enable-remote-write-receiver`, `emptyDir`, 요청 100m/256Mi · 한도 1 CPU/512Mi. 스크랩 잡 셋 — ① `kubernetes_sd_configs` pods, 네임스페이스 `llm-gateway`, 라벨 `app` 이 gateway|worker|mock-a|mock-b|mock-c 인 파드의 `/metrics`(포트는 컨테이너 포트 이름으로), 라벨 `app` · `pod` 를 남김 ② kubelet cAdvisor(노드 → `/api/v1/nodes/<node>/proxy/metrics/cadvisor`), ③ KEDA 오퍼레이터 지표(네임스페이스 `keda`, 아직 없으면 대상 0 이어도 오류 아님). 노드 이름 · IP 라벨은 relabel 로 지운다(공개 저장소 · 캡처 규칙).
+  - Grafana: 익명 Viewer, 로그인 폼 끔, 관리자 비밀번호는 Secret 에서, 요청 50m/128Mi · 한도 500m/256Mi. 데이터소스 uid `prom` 고정.
+  - 대시보드: §15.2 의 6줄(① k6 도착률 · 코드별 · dropped ② 게이트웨이 p50/p95/p99 ③ lag · pending · 워커 수 ④ 워커 CPU · 노드 CPU ⑤ 백엔드별 처리량 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀). 변수 `testid`(k6 run_id). k6 지표 이름은 k6 Prometheus remote write 출력의 이름(`k6_http_reqs_total` 등)을 공식 문서로 확인해 쓴다. 큐 게이지는 게이트웨이 2개가 같은 값을 내므로 `max()`.
+- **건드리지 말 것:** Go 코드, `deploy/base` · `deploy/overlays/*`, `scripts/deploy-local.sh`.
+- **검증 조건:**
+  1. `kubectl kustomize deploy/monitoring` 오류 없음. 출력에 `type: LoadBalancer` · `NodePort` 없음, 평문 비밀번호 없음(`grep -i password` 가 Secret 참조 줄뿐).
+  2. `bash -n scripts/monitoring.sh`. OrbStack k8s 에서 `scripts/deploy-local.sh local` 뒤 `scripts/monitoring.sh up` → 두 파드 Ready.
+  3. `scripts/monitoring.sh forward` 후 `curl -s localhost:19090/api/v1/targets` 에서 llm-gateway 파드 7개(gateway 2 · worker 2 · mock 3, redis 제외) 와 cAdvisor 가 `health="up"`.
+  4. `curl -s 'localhost:19090/api/v1/query?query=llmgw_gateway_requests_total'` 결과가 비어 있지 않음(요청 몇 건 뒤), `container_cpu_usage_seconds_total{namespace="llm-gateway"}` 도 있음.
+  5. remote write 수신 확인: `curl -s -o /dev/null -w '%{http_code}' -X POST localhost:19090/api/v1/write` 가 404 가 아님(400 · 204 등).
+  6. `curl -s localhost:13000/api/dashboards/uid/<uid>` 200(익명), 데이터소스 `prom` 이 `/api/datasources/uid/prom/health` OK.
+  7. 메모리: 두 파드 합계 `kubectl top`(없으면 OrbStack 표시) 값을 보고에 적는다. 끝나면 `scripts/monitoring.sh down`.
+- **범위 밖:** 새 Go 지표(T11), KEDA · metrics-server(T12), k6(T13), 알림 · Alertmanager.
+
+### T11 Go 지표 보강 · 남은 소비자 정리 (`internal/{queue,gateway,worker}`, `cmd/{gateway,worker}`)
+
+- **선행:** 없음(T10 과 병렬).
+- **목표:** §15.2 의 새 지표와 §15.6(ADR-026)의 소비자 정리를 넣는다. 동작은 바꾸지 않는다(지표 · 정리만).
+- **만들 것 / 고칠 것:**
+  - `internal/queue`: `GroupStats(ctx) (lag, pending int64, err error)` — `XINFO GROUPS` 의 `workers` 그룹 lag(nil 이면 기존 `Lag` 의 대체 규칙) · pending. `IdleConsumers(ctx, minIdle) ([]string, error)` — `XINFO CONSUMERS` 에서 pending 0 이고 기준 시간 이상 조용한 이름들. 기준은 Redis 7 의 `inactive`(마지막 성공 읽기, 없으면 `idle`)를 쓰고, 고른 이유와 실제 값 관찰을 보고에 적는다(`TODO(verify)` 닫기). 기존 `DeleteConsumer`(Lua, pending 0 일 때만)를 그대로 쓴다.
+  - `internal/gateway` · `cmd/gateway`: ① 지연 히스토그램 버킷에 3 · 4 · 6 · 8 을 더한다(나머지 유지). ② 스크랩 때 `GroupStats` 를 1s 타임아웃으로 불러 `llmgw_queue_lag` · `llmgw_queue_pending` 게이지를 내는 `prometheus.Collector`(실패하면 그 스크랩에선 값을 내지 않고 `llmgw_queue_stats_errors_total` +1). ③ go-redis `PoolStats()` 를 내는 Collector: `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total`(counter) · `llmgw_gateway_redis_pool_{total,idle}_conns`(gauge).
+  - `internal/worker` · `cmd/worker`: ① `llmgw_worker_inflight`(처리 중 작업 수, `process` 진입/종료로 증감). ② `llmgw_worker_breaker_open{backend}` — 스크랩 때 `breaker.Open` 을 1s 타임아웃으로 불러 0/1(실패 시 값 생략). ③ 회수 루프가 `CONSUMER_GC_INTERVAL`(기본 1m)마다 `IdleConsumers(CONSUMER_GC_IDLE)`(기본 10m) → 자기 자신은 빼고 `DeleteConsumer` → `llmgw_worker_consumers_deleted_total` 에 더하고 로그(`consumer` 이름, 수). 시간 관계 검증에 `CONSUMER_GC_IDLE ≥ 10 × CLAIM_MIN_IDLE` 을 더한다(살아 있는 소비자는 짧은 주기로 읽으므로).
+  - architecture §8(새 설정) · §9(이름이 바뀌었으면) · §15.6 을 구현과 맞춘다.
+- **건드리지 말 것:** `deploy/**`, `scripts/**`, `internal/{slots,breaker,reply,backend,mockllm}` 의 동작.
+- **검증 조건 (`TEST_REDIS_ADDR` 필요):**
+  1. `go test -race ./internal/queue/... ./internal/gateway/... ./internal/worker/... ./cmd/...` · `go vet ./...` · `gofmt -l .` 깨끗.
+  2. `GroupStats`: Enqueue 3 → Read 1 → (lag 2, pending 1). Done → (2, 0).
+  3. `IdleConsumers`: 소비자 A(pending 1, 오래 조용) · B(pending 0, 오래 조용) · C(pending 0, 방금 읽음) → B 만. 짧은 기준(수백 ms) + `Eventually`.
+  4. **BLOCK 중 삭제(R2 10번):** 소비자 X 가 `XREADGROUP BLOCK` 으로 기다리는 동안 X 를 `DeleteConsumer` → 그 뒤 Enqueue 한 작업을 X 가 정상으로 받거나(소비자 재생성) 다른 소비자가 받는다 — 작업이 사라지거나 두 번 처리되지 않음을 확인하고 실제 동작을 보고에 적는다.
+  5. 워커 정리: 가짜로 만든 빈 소비자 2개(오래 조용) + 살아 있는 워커 1개 → 짧은 `CONSUMER_GC_*` 로 Eventually 2개만 삭제, 워커 자신은 남음, 카운터 2.
+  6. 게이트웨이 `/metrics` 에 `llmgw_queue_lag` · `llmgw_queue_pending` · `llmgw_gateway_redis_pool_*` 가 있고, 히스토그램에 `le="4"` · `le="6"`. Redis 를 닫으면 큐 게이지는 빠지고 오류 카운터가 오르며 스크랩은 1s 안에 끝남.
+  7. 워커 `/metrics` 에 `llmgw_worker_inflight`(붙잡은 작업 1개 동안 1) · `llmgw_worker_breaker_open{backend="…"}`(회로를 열면 1).
+  8. 기존 테스트(`internal/e2e` 포함) 회귀 없음: `go test -race ./internal/e2e/...`.
+- **범위 밖:** 대시보드 · 매니페스트(T10), 확장 장치(T12), 수용 제어 원자화(§14 그대로).
+
+### T12 확장 장치 · 부하 구성 (`deploy/addons`, `deploy/components`, `deploy/overlays/load*`)
+
+- **선행:** T10 · T11 커밋.
+- **목표:** §15.1 · §15.3 · §15.4 의 부하 구성 네 가지를 만들고, KEDA 와 CPU HPA 가 실제로 워커 수를 바꾸는지 확인한다.
+- **만들 것:**
+  - `deploy/addons/keda/<버전>.yaml`, `deploy/addons/metrics-server/<버전>.yaml`(공식 릴리스 그대로 저장, 버전 고정 규칙). `scripts/addons.sh up|down`(apply · CRD Ready 대기 / 삭제). metrics-server 가 OrbStack kubelet 인증서 때문에 안 뜨면 `--kubelet-insecure-tls` 를 kustomize 패치로만 더하고(원본 파일은 그대로) 이유를 보고에 적는다.
+  - `deploy/overlays/load/`: `../../base` 위에 — §15.3 의 모의 지연 표(mock-a 계층 1, mock-b · mock-c 계층 2, `MOCK_PER_TOKEN_MS` 10), `MAX_QUEUE=50`, 워커 `replicas: 2`, `worker-backends` 는 모의 셋만. `overlays/local` 은 건드리지 않는다.
+  - `deploy/overlays/load-fixed12/`: `../load` + 워커 `replicas: 12`.
+  - `deploy/components/scale-keda/`: `ScaledObject`(§15.4: 트리거 `lagCount` 4 · `pendingEntriesCount` 4, 주소 `redis.llm-gateway.svc.cluster.local:6379`, 스트림 `llmgw:jobs`, 그룹 `workers`, min 1 · max 12, polling 5s, `advanced.horizontalPodAutoscalerConfig.behavior` = 확장 0s · 15s 마다 4 Pods / 축소 60s · 30s 마다 50%) + 워커 `replicas` 를 지우는 패치.
+  - `deploy/components/scale-cpu-hpa/`: `autoscaling/v2` HPA(CPU 평균 사용률 70%, min 1 · max 12, 같은 `behavior`) + 같은 `replicas` 제거 패치.
+  - `deploy/overlays/load-hpa/` · `deploy/overlays/load-keda/`: `../load` + 해당 component.
+  - `scripts/deploy-local.sh` 가 `load*` 오버레이 이름을 받게 한다(지금 구조 유지, Redis 재시작 안 함 규칙 유지).
+  - architecture §10 · §15.1 · §15.4 를 실제와 맞춘다.
+- **건드리지 말 것:** Go 코드, `deploy/overlays/{local,vllm}`, `deploy/monitoring`.
+- **검증 조건:**
+  1. 네 오버레이 `kubectl kustomize` 오류 없음. `load-keda` · `load-hpa` 출력의 워커 Deployment 에 `replicas` 없음. 네 출력 모두 `vllm` · `VLLM_` 없음. `local` 출력이 이 태스크 전과 같음(`diff`, **bash 로**).
+  2. `scripts/addons.sh up` → `kubectl get crd scaledobjects.keda.sh`, `kubectl top nodes` 가 값을 냄.
+  3. `load-keda` 배포: 유휴일 때 워커 1. 메인 검증용 짧은 부하 — `kubectl run` 일회성 파드(curl 이미지 고정 태그)로 게이트웨이에 동시 40 요청을 60초 동안 — 중 워커 수가 4 이상으로 늘고(`kubectl get hpa` · 파드 수), 부하가 끝나고 3분 안에 다시 줄어듦. KEDA 가 만든 HPA 의 `behavior` 가 설정값과 같음.
+  4. `load-hpa` 배포: `kubectl get hpa` 의 CPU 값이 `<unknown>` 이 아님. 같은 짧은 부하 중 워커 수 변화를 기록(늘지 않아도 실패 아님 — §13 의 가설, 숫자만 적음).
+  5. `load` · `load-fixed12`: 워커 2 · 12 가 Ready. 모의 서버 env 가 §15.3 표와 같음(`kubectl get deploy -o jsonpath`).
+  6. 끝나면 네임스페이스 삭제, `scripts/addons.sh down` 여부는 보고에 적고 메인이 정한다.
+- **범위 밖:** k6 · 시나리오(T13), 정식 측정(V3 · V4).
+
+### T13 k6 Job · 시나리오 · 런 스크립트 (`deploy/loadtest`, `scripts/loadtest.sh`)
+
+- **선행:** T12.
+- **목표:** §15.5 의 시나리오 L1~L5 를 같은 스크립트로 돌리고, 런 하나를 명령 하나로 재현한다(ADR-023 · 024).
+- **만들 것:**
+  - `deploy/loadtest/k6/scenarios.js`: 환경변수 `SCENARIO`(L1~L5) 하나로 단계를 고른다. 모두 `ramping-arrival-rate`/`constant-arrival-rate`(열린 모델), `preAllocatedVUs` · `maxVUs` 는 "도착률 × 최대 응답 시간(8s) × 1.5" 이상. 요청은 `max_tokens` 64 · 128 · 256 을 고르게, 프롬프트는 `max_tokens` 이상 단어(§15.3). 단계마다 태그 `stage`. L4 는 2분째 · 4분째에 `http://mock-a:8000/admin/fault` 로 `fail_rate` 1 · 0(별도 시나리오 exec, 응답 코드 확인). `thresholds` 는 두지 않는다(판정은 §15.5 PromQL) — 대신 `handleSummary` 로 코드별 수 · p50/p95/p99 · `dropped_iterations` 를 JSON 으로 stdout 끝에 찍는다.
+  - `deploy/loadtest/job.yaml`: `grafana/k6:<고정 태그>` Job, `backoffLimit: 0`, `ttlSecondsAfterFinished` 600, CPU 한도 1 · 메모리 512Mi, 스크립트 ConfigMap(configMapGenerator), 출력 `experimental-prometheus-rw` → `http://prometheus.llm-gateway-mon.svc:9090/api/v1/write`, `K6_PROMETHEUS_RW_TREND_STATS=p(50),p(95),p(99)`, 태그 `testid`. 대상은 `http://gateway.llm-gateway.svc:8000`(실제 Service 이름 · 포트를 확인).
+  - `scripts/loadtest.sh <구성> <시나리오>`: ① `run_id=<날짜시각>-<구성>-<시나리오>` ② 네임스페이스 `llm-gateway` 삭제 → 대기 → `deploy-local.sh <구성>` → 모든 파드 Ready + 30s 안정 대기 ③ k6 Job 생성(run_id · SCENARIO 주입) → 완료 대기 ④ Job 로그를 `loadtest/results/<run_id>/k6.log` · 끝 요약을 `summary.json` ⑤ 시작 · 끝 시각(UTC)과 구성 · 이미지 태그를 `meta.json` ⑥ Prometheus 에서 §15.5 판정 쿼리(구간 = 시작~끝)를 돌려 `verdict.json`. 판정 쿼리는 `scripts/verdict.promql`(또는 스크립트 안)에 기준 번호별로 적는다. 관측 스택 · 애드온이 없으면 안내하고 멈춘다.
+  - `docs/architecture.md` §15.5 에 실행 방법 한 줄, `README` 는 건드리지 않음.
+- **건드리지 말 것:** Go 코드, `deploy/{base,overlays,components,monitoring,addons}` (필요하면 보고).
+- **검증 조건:**
+  1. `bash -n scripts/loadtest.sh`, `kubectl kustomize deploy/loadtest` 오류 없음. k6 스크립트 문법: `docker run --rm -v …:/s grafana/k6:<태그> inspect /s/scenarios.js`(SCENARIO 마다).
+  2. **연습 런:** 스크립트에 `SCENARIO=SMOKE`(2 rps 1분)를 더해 `scripts/loadtest.sh load SMOKE` → Job 성공, `summary.json` 에 200 약 120건 · `dropped_iterations` 0 · 5xx 0, `verdict.json` 이 생김.
+  3. Prometheus 에 `k6_http_reqs_total{testid="<run_id>"}`(이름은 T10 에서 확인한 것) 가 있고, 게이트웨이 `llmgw_gateway_requests_total` 증가분과 k6 건수 차이가 2% 이내.
+  4. 런을 두 번 연달아 돌려도 둘째 런 시작 때 큐 lag 0 · HPA/ScaledObject 잔재 없음(런 격리).
+  5. `git status` 에 `loadtest/results/` 가 나오지 않음(.gitignore).
+- **범위 밖:** L1~L5 정식 실행과 해석(V3 · V4).
+
+### V3 L1 · L2 구성별 측정 (기준선 · 비교)
+- **선행:** T13. 관측 스택 · 애드온 켬.
+- **실행:** `scripts/loadtest.sh` 로 L1 × {load, load-hpa, load-keda}, L2 × {load, load-hpa, load-keda, load-fixed12}. 런 사이 2분 쉼. 무효 조건(§15.5 기준 0)에 걸리면 한 번만 다시.
+- **보고:** 런마다 run_id · `summary.json` 요점 · `verdict.json` 의 기준 1 · 3 · 4 · 6 통과/실패와 숫자, 워커 수 시간표(Prometheus 쿼리 결과), pod-seconds. 대시보드 캡처(노드 이름 · IP 없게) 경로. 파일은 바꾸지 않는다(결과는 git 제외 폴더).
+
+### V4 L3 · L4 · L5 (KEDA)
+- **선행:** V3.
+- **실행:** `load-keda` 에서 L3 · L4 · L5. 
+- **보고:** 기준 2 · 5 · 6 과 L4 의 폴백 · 회로 열림/닫힘 시각, 5xx 수. V3 와 같은 형식. 끝나면 네임스페이스 · 관측 · 애드온을 내리고 k8s 를 끌지 메인에 묻는다.
 
 ## 3단계 (윤곽)
 

@@ -343,14 +343,16 @@ LLM 요청 처리 시간의 대부분은 백엔드(GPU) 응답을 **기다리는
 ```
 deploy/
   monitoring/            # Prometheus 1 · Grafana 1 (ADR-021). 부하 때만 띄운다
+  addons/                # KEDA · metrics-server 공식 릴리스 YAML(버전 고정, 저장소에 보관)
   components/
-    scale-keda/          # worker ScaledObject (redis-streams lagCount)
+    scale-keda/          # worker ScaledObject (redis-streams lagCount + pendingEntriesCount)
     scale-cpu-hpa/       # worker HPA (CPU) — 비교 실험용
   overlays/
     load/                # 부하 기준 구성: 보정한 모의 지연(15.3), 워커 고정 2
     load-hpa/            # load + scale-cpu-hpa
     load-keda/           # load + scale-keda
-  loadtest/              # k6 Job · 스크립트 ConfigMap (ADR-023)
+    load-fixed12/        # load + 워커 고정 12 (L2 비교용)
+  loadtest/              # k6 Job · 스크립트 ConfigMap (ADR-023). 결과는 저장소 루트 loadtest/results/(git 제외)
 ```
 
 - `load*` 오버레이는 `local` 과 같은 base 를 쓰고, 백엔드는 mock-a(계층 1) · mock-b · mock-c(계층 2)뿐이다. 확장 장치가 `replicas` 를 맡는 구성(`load-hpa` · `load-keda`)에서는 워커 Deployment 의 `replicas` 를 지워 `kubectl apply` 가 되돌리지 않게 한다.
