@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # OrbStack 내장 k8s 에 로컬 배포. OrbStack 은 Docker 이미지 저장소를 k8s 와 공유한다.
-# 사용: scripts/deploy-local.sh [local|vllm]   (기본 local = 모의 서버만, 부하용)
+# 사용: scripts/deploy-local.sh [local|vllm|load|load-fixed12|load-hpa|load-keda]   (기본 local = 모의 서버만)
+#   load*: 2단계 부하 구성(§15.1, 보정한 모의 지연). load-hpa · load-keda 는 addons.sh up 이 먼저 필요하다.
 #   vllm: 진짜 vLLM(계층 1) + 모의 서버(계층 2). .env 의 VLLM_URL · VLLM_MODEL 로 Secret 을 만든다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 CTX=orbstack
 NS=llm-gateway
 OVERLAY=${1:-local}
-case "$OVERLAY" in local | vllm) ;; *) echo "usage: $0 [local|vllm]" >&2; exit 2 ;; esac
+case "$OVERLAY" in local | vllm | load | load-fixed12 | load-hpa | load-keda) ;; *) echo "usage: $0 [local|vllm|load|load-fixed12|load-hpa|load-keda]" >&2; exit 2 ;; esac
 
 docker build -t llm-gateway:dev .
 # 네임스페이스가 먼저 있어야 서버 쪽 검증이 통과한다

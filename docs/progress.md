@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — T12 확장 장치 · 부하 구성 (ADR-029)
+- **한 일:** KEDA v2.21.2 · metrics-server v0.9.1(버전 고정, 저장소 보관), `load` · `load-fixed12` · `load-hpa` · `load-keda`. 재검증에서 KEDA 가 확장하지 않는 런 → 부하 중 Redis `lag` 가 nil(KEDA 는 0)인 것과 ADR-028 식의 빈틈 → **ADR-029**: KEDA `streamLength` 4, 대기 수 = `XLEN − pending`. 상세는 `docs/sessions/T12.md`.
+- **검증 결과:** 재배포 5초 뒤 동시 40 · 60초 → 워커 1 → 10(45초), 200 응답 2474건(이전 구성 420건), 2분 뒤 1로 축소. CPU HPA 는 같은 부하에서 1 고정(CPU 4~8%). `go test -race ./...` 전부 ok.
+- **다음 할 일:** T13 k6 Job · 런 스크립트(배포 뒤 그룹 생성 · HPA 지표 확인을 대기 조건에 넣기).
+
 ## 2026-12-17 — T10 관측 스택
 - **한 일:** Prometheus · Grafana 직접 매니페스트(`llm-gateway-mon`), 대시보드 한 장, `scripts/monitoring.sh`. Grafana 한도 512Mi, 컨테이너 지표는 kubelet `/metrics/resource`(OrbStack cAdvisor 에 `container_*` 없음). 상세는 `docs/sessions/T10.md`.
 - **검증 결과:** 타깃 8개 up, T11 새 지표 값 확인, remote write 수신 400, Grafana 200 · 데이터소스 OK, 라벨에 IP 0. 관측 스택 메모리 약 500Mi.

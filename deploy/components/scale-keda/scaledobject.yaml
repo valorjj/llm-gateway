@@ -1,0 +1,30 @@
+# 워커 확장(ADR-029, §15.4). 4 × 12 = 48 ≤ MAX_QUEUE(50).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+spec:
+  scaleTargetRef:
+    name: worker
+  minReplicaCount: 1
+  maxReplicaCount: 12
+  pollingInterval: 5
+  advanced:
+    horizontalPodAutoscalerConfig:
+      behavior:
+        scaleUp:
+          stabilizationWindowSeconds: 0
+          policies:
+            - {type: Pods, value: 4, periodSeconds: 15}
+        scaleDown:
+          stabilizationWindowSeconds: 60
+          policies:
+            - {type: Percent, value: 50, periodSeconds: 30}
+  triggers:
+    # 스트림 길이 = 대기 + 처리 중(끝난 항목은 XDEL). 필요한 워커 수 ≈ ⌈XLEN ÷ 4⌉.
+    # Redis 의 lag 필드는 쓰지 않는다 — 순서 없는 XDEL 로 nil 이 되고 KEDA 는 0 으로 읽는다(ADR-029).
+    - type: redis-streams
+      metadata:
+        address: redis.llm-gateway.svc.cluster.local:6379
+        stream: llmgw:jobs
+        streamLength: "4"

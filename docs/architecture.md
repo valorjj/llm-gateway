@@ -49,8 +49,8 @@ sequenceDiagram
   participant B as 백엔드(mock / vLLM)
   C->>G: POST /v1/chat/completions
   G->>G: 검증 (JSON · model · stream=false · 크기), 작업 id 생성
-  G->>R: XINFO GROUPS → lag
-  alt lag ≥ MAX_QUEUE
+  G->>R: XLEN · XINFO GROUPS → 대기 = XLEN − pending
+  alt 대기 ≥ MAX_QUEUE
     G-->>C: 429 + Retry-After
   end
   G->>G: 대기자 등록(id) — XADD 보다 먼저
@@ -114,14 +114,15 @@ sequenceDiagram
 5. **시도 루프 (§5, §6):** 후보 = 전체 − 열린 것 − 이번 요청에서 시도한 것. **후보가 비었으면 바로 502.** 후보가 있는데 슬롯이 없으면 마감 안에서 백오프로 기다린다(마감이 지나면 4 와 같이 버린다).
 6. **마무리:** 응답 `Push` → `Done`(`XACK` + `XDEL`) → 슬롯 `Release` → 하트비트 중지.
 
-"여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 그룹의 `lag` 에 남는다. 이 수가 수용 제어와 2단계 KEDA 의 신호다.
+"여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 스트림에 대기로 남는다. 대기 수(§3.3)는 수용 제어의 신호, 스트림 길이(대기 + 처리 중)는 2단계 KEDA 의 신호다(ADR-029).
 
 **경쟁 (T5 에서 확인):** 여유 확인을 통과해 이미 `XREADGROUP BLOCK` 에 들어간 고루틴은, 그 사이 슬롯이 다 차도 작업을 가져간다. 그래서 파드마다 최대 `WORKER_CONCURRENCY` 개의 작업이 `lag` 대신 `pending` 에서 슬롯을 기다릴 수 있다. 이 수는 워커 고루틴 총수로 묶이고, ADR-016 의 용량 관계(고루틴 총수 ≤ 슬롯 총합)에서는 거의 생기지 않는다. 2단계에서 `pending` 도 함께 그려 크기를 확인한다.
 
-### 3.3 대기 수 (`lag`)
+### 3.3 대기 수 (ADR-029)
 
-- 대기 수 = `XINFO GROUPS` 의 `lag`(아직 아무도 읽지 않은 수). Redis 7 이상.
-- `XDEL` 은 이미 전달된 항목에만 하므로 `lag` 계산은 유효하게 유지된다(T3 테스트로 확인). **읽지 않은 항목을 `XDEL` 하면 Redis 는 `lag` 를 `nil` 로 주고, go-redis v9 는 이를 `-1` 로 돌려준다.** 그때는 보수적으로 `XLEN` 을 쓴다. `XTRIM MAXLEN` 으로 읽지 않은 항목을 잘랐을 때는 `lag` 가 `nil` 이 되지 않았다(Redis 7, T3 확인).
+- 끝난 항목은 `XACK` + `XDEL` 하므로 스트림 길이(`XLEN`) = 대기 + 처리 중(그룹 pending). **대기 수 = `XLEN` − pending**(0 미만이면 0). 둘 다 `XINFO GROUPS` · `XLEN` 으로 늘 정확히 읽힌다.
+- **Redis 의 `lag` 는 쓰지 않는다.** 동시에 처리한 항목을 끝난 순서대로 `XDEL` 하면 Redis 가 lag 를 nil 로 주는 일이 잦다(T12 조사: 워커 1개 · 동시 4 · 순서 섞인 완료를 Redis 안에서 200회 시뮬레이션해 194회 nil, `XDEL` 없이는 0회. 정확한 발생 조건은 확인하지 않았다). 처음 설계(T3)는 "전달된 항목만 지우므로 유효" 로 보았으나 동시 처리 순서를 재현하지 않은 테스트였다.
+- 그룹이나 스트림이 아직 없으면 대기 = `XLEN`(없으면 0), pending = 0.
 - 수용 제어는 "확인 → `XADD`" 사이에 동시 요청이 몰리면 `MAX_QUEUE` 를 그 수만큼 넘을 수 있다. 상한이 아니라 **"근처로 묶는" 장치**로 받아들인다(Lua 로 원자화하지 않는다, `// yagni:`).
 - 안전망: `XADD … MAXLEN ~ 10000`.
 
@@ -193,7 +194,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | 공통 | `LOG_LEVEL` | `info` | slog 수준 |
 | gateway | `LISTEN_ADDR` | `:8000` | |
 | gateway | `MODEL_NAME` | `llmgw-default` | 클라이언트가 보는 모델 이름 |
-| gateway | `MAX_QUEUE` | `200` | lag 가 이 값 이상이면 429 |
+| gateway | `MAX_QUEUE` | `200` | 대기 수(§3.3)가 이 값 이상이면 429 |
 | gateway | `REQUEST_TIMEOUT` | `60s` | 요청 마감 |
 | gateway | `MAX_BODY_BYTES` | `1048576` | |
 | gateway | `SHUTDOWN_DELAY` | `5s` | SIGTERM 뒤 readiness 를 내리고 새 요청을 받으며 기다리는 시간 |
@@ -252,7 +253,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_reclaimed_total` | counter | worker |
 | `llmgw_worker_consumers_deleted_total` | counter (남은 소비자 정리, 2단계 · ADR-026) | worker |
 | `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total` · `llmgw_gateway_redis_pool_{total,idle}_conns` | counter / gauge (go-redis `PoolStats`, 2단계 · ADR-025) | gateway |
-| `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (스크랩 때 `XINFO GROUPS`, 1s 타임아웃. 실패하면 그 스크랩에선 값 없음, 2단계 · R2) | gateway |
+| `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (대기 = `XLEN − pending`(§3.3) · 처리 중. 스크랩 때 `XLEN` · `XINFO GROUPS`, 1s 타임아웃. 실패하면 그 스크랩에선 값 없음, 2단계 · R2) | gateway |
 | `llmgw_queue_stats_errors_total` | counter (위 읽기 실패 횟수. 실패한 스크랩 다음 스크랩에 보인다) | gateway |
 | `llmgw_worker_inflight` | gauge (처리 중인 작업, 2단계 · R2) | worker |
 | `llmgw_worker_breaker_open{backend}` | gauge (스크랩 때 회로 상태 0/1, 2단계 · R2) | worker |
@@ -274,9 +275,12 @@ deploy/
   overlays/
     local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게. 부하용 — 진짜 vLLM 이 없다
     vllm/                   # 1.5단계: local 위에 쌓음. BACKENDS 만 vllm(계층1) + mock-a/b/c(계층2)로 바꾸고, 워커에 Secret llm-gateway-vllm 의 VLLM_URL · VLLM_MODEL 을 secretKeyRef 로 주입
+    load/ load-fixed12/ load-hpa/ load-keda/   # 2단계 부하 구성(§15.1)
+  components/scale-keda/ · scale-cpu-hpa/      # 워커 확장 장치(§15.4)
+  addons/keda/ · metrics-server/               # 공식 릴리스 YAML(버전 고정)
 ```
 
-- **오버레이 두 개 (ADR-019):** 진짜 vLLM 은 `vllm` 오버레이에만 있다. `local` 에는 `vllm` · `VLLM_` 가 없어 부하 구성에서 진짜 서버로 요청이 갈 수 없다. `scripts/deploy-local.sh [local|vllm]` 이 배포하고, `vllm` 이면 `.env` 의 `VLLM_URL` · `VLLM_MODEL` 로 Secret 을 만든다(`--from-env-file` 로 읽어 명령줄 인자에도 값이 없음, 매니페스트 파일 없음, 값 출력 없음). Secret 이 없으면 워커 파드가 `CreateContainerConfigError` 가 된다.
+- **오버레이 두 개 (ADR-019):** 진짜 vLLM 은 `vllm` 오버레이에만 있다. `local` 에는 `vllm` · `VLLM_` 가 없어 부하 구성에서 진짜 서버로 요청이 갈 수 없다. `scripts/deploy-local.sh [local|vllm|load|load-fixed12|load-hpa|load-keda]` 가 배포하고, `vllm` 이면 `.env` 의 `VLLM_URL` · `VLLM_MODEL` 로 Secret 을 만든다(`--from-env-file` 로 읽어 명령줄 인자에도 값이 없음, 매니페스트 파일 없음, 값 출력 없음). Secret 이 없으면 워커 파드가 `CreateContainerConfigError` 가 된다.
 
 - **이미지:** 오버레이는 `llm-gateway:dev` 를 쓴다. OrbStack k8s 는 Mac 의 Docker 이미지 저장소를 그대로 쓰므로 `docker build -t llm-gateway:dev` 후 `kubectl rollout restart` 면 된다(`imagePullPolicy: IfNotPresent`, 레지스트리 없음). 재시작은 우리 이미지의 Deployment 만 한다 — Redis 를 재시작하면 대기 중인 큐와 회로 상태가 지워진다(V2 에서 발견). `TODO(verify)`: 다음 배포 때 Redis 파드 나이가 유지되는지 확인. 추적 파일을 고치지 않으니 3단계 Argo CD 와 부딪히지 않는다. 3단계에서 CI 가 git 해시 태그로 레지스트리에 올리게 바꾼다. 공유 저장소 동작은 T8 에서 확인했다: `docker build` 한 이미지를 파드가 `Container image "llm-gateway:dev" already present on machine` 로 그대로 쓴다. 단 `USER` 는 숫자(`65532:65532`)여야 한다 — 이름(`nonroot`)이면 `runAsNonRoot` 검증이 `CreateContainerConfigError` 로 실패한다.
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
@@ -286,7 +290,7 @@ deploy/
   - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
 - **자원 (작게, 규칙 9):** requests / limits — gateway·worker 50m·64Mi / 500m·128Mi, mock 20m·32Mi / 200m·64Mi, redis 50m·64Mi / 500m·192Mi. 1단계에 떠 있는 파드는 8개.
 - **보안 기본:** 비루트, `readOnlyRootFilesystem: true`, distroless.
-- **2단계 자리:** worker 에 KEDA `ScaledObject`(redis-streams, `lagCount`, `maxReplicaCount: 12` = ADR-016). gateway 확장 기준은 2단계 ADR 로 정한다.
+- **2단계:** worker 확장은 `components/scale-keda`(ScaledObject, §15.4)가 맡는다. gateway 는 고정 2(ADR-025).
 
 ## 11. 포트 (이 표가 단일 기준)
 
@@ -348,7 +352,7 @@ deploy/
   monitoring/            # Prometheus 1 · Grafana 1 (ADR-021). 부하 때만 띄운다
   addons/                # KEDA · metrics-server 공식 릴리스 YAML(버전 고정, 저장소에 보관)
   components/
-    scale-keda/          # worker ScaledObject (redis-streams lagCount + pendingEntriesCount)
+    scale-keda/          # worker ScaledObject (redis-streams streamLength, ADR-029)
     scale-cpu-hpa/       # worker HPA (CPU) — 비교 실험용
   overlays/
     load/                # 부하 기준 구성: 보정한 모의 지연(15.3), 워커 고정 2
@@ -359,7 +363,9 @@ deploy/
 ```
 
 - `load*` 오버레이는 `local` 과 같은 base 를 쓰고, 백엔드는 mock-a(계층 1) · mock-b · mock-c(계층 2)뿐이다. 확장 장치가 `replicas` 를 맡는 구성(`load-hpa` · `load-keda`)에서는 워커 Deployment 의 `replicas` 를 지워 `kubectl apply` 가 되돌리지 않게 한다.
-- 설치물: KEDA(공식 릴리스 YAML, 버전 고정, ADR-022), metrics-server(CPU HPA 에 필요, 공식 YAML 버전 고정). `TODO(verify)`: OrbStack 에서 metrics-server 가 kubelet TLS 옵션 없이 도는지.
+- 설치물: KEDA **v2.21.2**(`deploy/addons/keda/v2.21.2.yaml`, 호환 표: k8s v1.34 ~ v1.36, ADR-022), metrics-server **v0.9.1**(`deploy/addons/metrics-server/v0.9.1.yaml`, 호환 표: k8s 1.34+). 둘 다 공식 릴리스 YAML 을 그대로 저장했다. `scripts/addons.sh up|down` 이 KEDA 를 `--server-side` 로 적용(CRD 가 커서), CRD Established · Deployment · APIService(`metrics.k8s.io` · `external.metrics.k8s.io`) Available 까지 기다린다. metrics-server 는 OrbStack(k8s v1.36.5)에서 `--kubelet-insecure-tls` 없이 그대로 뜬다(T12 실측, `kubectl top nodes` 값 나옴) — 그래서 kustomize 패치는 없다.
+- **컴포넌트 네임스페이스:** `scale-*` 컴포넌트의 리소스는 `../load` 의 `namespace` 변환을 받지 못한다(T12 에서 ScaledObject 가 `default` 에 생겨 발견). `load-hpa` · `load-keda` 오버레이가 `namespace: llm-gateway` 를 직접 가진다.
+- **부하 구성 오버레이:** `load` = base + §15.3 의 모의 지연 · `MOCK_PER_TOKEN_MS=10` · gateway `MAX_QUEUE=50` · 워커 `replicas: 2` · `worker-backends` 는 모의 셋만(`backends.json` 은 `local` 과 같은 내용의 사본). `load-fixed12` 는 `replicas: 12`. `load-hpa` · `load-keda` 는 컴포넌트가 워커의 `replicas` 를 JSON patch 로 지운다. `local` · `vllm` 은 그대로다.
 
 ### 15.2 관측 (ADR-021)
 
@@ -369,7 +375,7 @@ deploy/
 - **파일과 설치:** `deploy/monitoring/`(`prometheus.yaml` · `grafana.yaml` · `config/*`(ConfigMap 으로 생성, 내용이 바뀌면 이름 해시가 바뀌어 파드가 다시 뜬다) · `dashboards/llm-gateway.json`, uid `llm-gateway`, 데이터소스 uid `prom`). `scripts/monitoring.sh up|down|forward`. 이미지는 태그 + 다이제스트 고정: Prometheus `v3.17.0`, Grafana `13.3.3`. kubelet 리소스 지표는 `llm-gateway` · `llm-gateway-mon` · `keda` 네임스페이스와 노드 전체(`node_*`)만 남긴다(시리즈 수 절약, 실측 약 600 시리즈). 지표는 kubelet 이 10~15s 마다 갱신하므로 CPU 패널은 30s 창으로 rate 를 낸다. 모든 대상에서 `instance` 는 파드 이름 또는 `node` 로 바꿔 IP · 노드 이름을 남기지 않는다.
 - **k6 지표 이름(공식 문서):** remote write 출력은 Counter → `k6_*_total`(`k6_http_reqs_total` · `k6_dropped_iterations_total`), Trend → `K6_PROMETHEUS_RW_TREND_STATS` 의 통계마다 `k6_http_req_duration_p95` 꼴. 대시보드는 `testid` 라벨로 런을 고르므로 T13 이 k6 에 `K6_PROMETHEUS_RW_LABELS=testid=<run_id>` 를 준다.
 - **새 지표(§9 에 추가):** `llmgw_queue_lag` · `llmgw_queue_pending`(게이트웨이가 스크랩 때 `XINFO GROUPS` 로 읽는 게이지, 1s 타임아웃), `llmgw_worker_inflight`(워커가 처리 중인 작업), `llmgw_worker_breaker_open{backend}`(스크랩 때 회로 상태), 게이트웨이 Redis 풀 통계(ADR-025). 게이트웨이 지연 히스토그램 버킷에 3 · 4 · 6 · 8s 를 더한다(판정 기준 경계).
-- **대시보드 한 장 (한 시간축):** ① k6 도착률 · 200 · 429 · 5xx · dropped ② 게이트웨이 p50 · p95 · p99(히스토그램) ③ lag · pending · 워커 파드 수(`count(up{app="worker"} == 1)` — 종료 중인 파드도 잠깐 세는 근사) ④ 워커 CPU · 노드 CPU ⑤ 백엔드별 처리량 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀.
+- **대시보드 한 장 (한 시간축):** ① k6 도착률 · 200 · 429 · 5xx · dropped ② 게이트웨이 p50 · p95 · p99(히스토그램) ③ 대기 · 처리 중(합 = KEDA 신호) · 워커 파드 수(`count(up{app="worker"} == 1)` — 종료 중인 파드도 잠깐 세는 근사) ④ 워커 CPU · 노드 CPU ⑤ 백엔드별 처리량 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀.
 - **메모리 예산:** 관측 · KEDA · metrics-server · k6 를 합쳐 1.5~2.5GiB 늘어난다(R2 추정). 부하가 끝나면 모두 내린다.
 
 ### 15.3 모의 지연 보정 (ADR-027)
@@ -385,11 +391,12 @@ deploy/
 - 요청 하나 ≈ 0.35~0.45s + 0.64~2.56s → 평균 약 1.9s. **천장 ≈ 슬롯 48 ÷ 1.9s ≈ 25 rps.** 워커 2개(동시 8) ≈ 4 rps, 워커 12개(동시 48) ≈ 25 rps. ADR-016 의 관계(워커 12 × 4 = 슬롯 48)는 그대로다.
 - `MAX_QUEUE` 는 리틀의 법칙으로 정한다: 대기 시간 ≈ 큐 길이 ÷ 처리량. 천장에서 대기를 2s 안팎으로 묶으려면 25 rps × 2s = **50**. `load*` 오버레이는 `MAX_QUEUE=50`.
 
-### 15.4 확장 (ADR-016, 022, 025, 028)
+### 15.4 확장 (ADR-016, 022, 025, 029)
 
-- **워커 — KEDA `ScaledObject` (ADR-028):** redis-streams 트리거 둘 — `lagCount` 4 · `pendingEntriesCount` 4(그룹 `workers`, 주소 `redis.llm-gateway.svc.cluster.local:6379`). 필요한 워커 수 ≈ ⌈max(lag, pending) ÷ 4⌉. 바쁜 워커는 pending 이 붙잡고, 대기가 생기면 lag 가 늘린다. `minReplicaCount` 1, `maxReplicaCount` 12, `pollingInterval` 5s. `cooldownPeriod` 는 0 으로 내릴 때만 쓰이므로 두지 않는다.
+- **워커 — KEDA `ScaledObject` (ADR-029):** redis-streams 트리거 하나 `streamLength: "4"`(스트림 `llmgw:jobs`, 주소 `redis.llm-gateway.svc.cluster.local:6379`). 스트림 길이 = 대기 + 처리 중 = 수요이므로 필요한 워커 수 = ⌈수요 ÷ 4⌉ — 바쁜 워커는 유지되고, 대기가 하나라도 생기면 그만큼 늘어난다. `minReplicaCount` 1, `maxReplicaCount` 12, `pollingInterval` 5s. `cooldownPeriod` 는 0 으로 내릴 때만 쓰이므로 두지 않는다. (ADR-028 의 lag · pending 두 트리거는 lag 가 nil 이 되고 `max()` 식에 빈틈이 있어 버렸다.)
+- **KEDA 구현 메모(T12):** 생성된 HPA 이름은 `keda-hpa-worker`, `behavior` 는 설정값과 같다(`kubectl get hpa -o jsonpath` 로 확인). KEDA 오퍼레이터 지표는 파드 `app=keda-operator` · 포트 8080(`keda_scaler_metrics_value` 등)이며 관측 스택의 `keda` 잡이 그대로 긁는다.
 - **안정화(`behavior`, 세 구성 공통):** 확장 — 안정화 0s, 15s 마다 최대 4개 추가. 축소 — 안정화 60s, 30s 마다 최대 50%. 기본값(축소 300s)이면 시나리오 안에서 축소가 안 보인다(R2 2번).
-- **불변식:** `lagCount × maxReplicaCount ≤ MAX_QUEUE`(4 × 12 = 48 ≤ 50). 최대로 늘어난 뒤에야 429 가 나가기 시작한다.
+- **불변식:** 워커가 최대에 이르는 수요(4 × 12 = 48) < 첫 429 가 나는 수요(처리 중 48 + 대기 `MAX_QUEUE` 50 = 98). 최대로 늘어난 뒤에야 429 가 나가기 시작한다.
 - **워커 — CPU HPA(비교용):** 같은 `behavior`, CPU 요청 50m 의 70%, 최소 1 · 최대 12. 요청값(50m)은 세 구성 모두 같다. 논거는 요청값이 아니라 "파드 CPU 는 그 파드의 처리량(최대 약 2.1 rps)에 비례하고, 큐가 얼마나 쌓였든 상한이 같다"는 점이다 — 그래서 CPU 는 대기 길이를 알려 주지 못한다(§13). 측정에서 워커 CPU 를 함께 그려 이 주장을 확인한다.
 - **워커 — 고정 2(기준선) · 고정 12(L2 상한 참고).** 고정 12 와 KEDA 의 pod-seconds(파드 수 × 시간)를 비교해 비용도 적는다.
 - **게이트웨이:** 고정 2(ADR-025). 병목이 아님을 15.2 ⑥ 으로 보인다.

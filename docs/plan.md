@@ -300,7 +300,7 @@ R2 설계 리뷰(끝남, ADR-028)
   - `deploy/addons/keda/<버전>.yaml`, `deploy/addons/metrics-server/<버전>.yaml`(공식 릴리스 그대로 저장, 버전 고정 규칙). `scripts/addons.sh up|down`(apply · CRD Ready 대기 / 삭제). metrics-server 가 OrbStack kubelet 인증서 때문에 안 뜨면 `--kubelet-insecure-tls` 를 kustomize 패치로만 더하고(원본 파일은 그대로) 이유를 보고에 적는다.
   - `deploy/overlays/load/`: `../../base` 위에 — §15.3 의 모의 지연 표(mock-a 계층 1, mock-b · mock-c 계층 2, `MOCK_PER_TOKEN_MS` 10), `MAX_QUEUE=50`, 워커 `replicas: 2`, `worker-backends` 는 모의 셋만. `overlays/local` 은 건드리지 않는다.
   - `deploy/overlays/load-fixed12/`: `../load` + 워커 `replicas: 12`.
-  - `deploy/components/scale-keda/`: `ScaledObject`(§15.4: 트리거 `lagCount` 4 · `pendingEntriesCount` 4, 주소 `redis.llm-gateway.svc.cluster.local:6379`, 스트림 `llmgw:jobs`, 그룹 `workers`, min 1 · max 12, polling 5s, `advanced.horizontalPodAutoscalerConfig.behavior` = 확장 0s · 15s 마다 4 Pods / 축소 60s · 30s 마다 50%) + 워커 `replicas` 를 지우는 패치.
+  - `deploy/components/scale-keda/`: `ScaledObject`(§15.4: 트리거 ~~`lagCount` 4 · `pendingEntriesCount` 4~~ → `streamLength` 4(ADR-029), 주소 `redis.llm-gateway.svc.cluster.local:6379`, 스트림 `llmgw:jobs`, 그룹 `workers`, min 1 · max 12, polling 5s, `advanced.horizontalPodAutoscalerConfig.behavior` = 확장 0s · 15s 마다 4 Pods / 축소 60s · 30s 마다 50%) + 워커 `replicas` 를 지우는 패치.
   - `deploy/components/scale-cpu-hpa/`: `autoscaling/v2` HPA(CPU 평균 사용률 70%, min 1 · max 12, 같은 `behavior`) + 같은 `replicas` 제거 패치.
   - `deploy/overlays/load-hpa/` · `deploy/overlays/load-keda/`: `../load` + 해당 component.
   - `scripts/deploy-local.sh` 가 `load*` 오버레이 이름을 받게 한다(지금 구조 유지, Redis 재시작 안 함 규칙 유지).
@@ -314,6 +314,11 @@ R2 설계 리뷰(끝남, ADR-028)
   5. `load` · `load-fixed12`: 워커 2 · 12 가 Ready. 모의 서버 env 가 §15.3 표와 같음(`kubectl get deploy -o jsonpath`).
   6. 끝나면 네임스페이스 삭제, `scripts/addons.sh down` 여부는 보고에 적고 메인이 정한다.
 - **범위 밖:** k6 · 시나리오(T13), 정식 측정(V3 · V4).
+
+- **추가 명세 (T12 재검증 뒤, ADR-029):** 재배포 직후 KEDA 가 확장하지 않는 런이 나왔고, 원인은 부하 중 Redis `lag` 가 nil 이 되는 것(KEDA 는 0 으로 읽음)과 ADR-028 식의 빈틈이었다.
+  - `deploy/components/scale-keda/scaledobject.yaml`: 트리거를 `streamLength: "4"` 하나로 바꾼다.
+  - `internal/queue`: `GroupStats` 의 lag 를 `max(0, XLEN − pending)` 로 계산한다(Redis `lag` 필드는 쓰지 않음, 그룹 · 스트림이 없을 때 규칙은 그대로). `Lag` 도 같은 값. 테스트: 동시 처리 순서를 섞어 `XDEL` 한 뒤에도(Redis lag 가 nil 이 되는 상황) 대기 수가 정확한지, pending 이 XLEN 보다 클 때 0.
+  - 검증: `go test -race ./internal/queue/... ./internal/gateway/... ./internal/e2e/...`, 그리고 **재배포 직후(5s · 15s · 40s 대기) 부하 세 번** 모두 워커가 대기 수만큼 늘어남(HPA 의 지표 값과 Redis `XLEN` 이 맞음). CPU HPA 비교는 다시 돌릴 필요 없음.
 
 ### T13 k6 Job · 시나리오 · 런 스크립트 (`deploy/loadtest`, `scripts/loadtest.sh`)
 

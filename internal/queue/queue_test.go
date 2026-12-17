@@ -96,42 +96,29 @@ func TestLagSurvivesXDel(t *testing.T) {
 	mustLag(t, q, 1)
 }
 
-// Trimming unread entries makes Redis unable to compute lag (go-redis reports
-// -1); Lag must then fall back to XLEN. The raw value is logged so the actual
-// Redis behaviour is visible.
-func TestLagFallbackAfterTrim(t *testing.T) {
+// XTRIM of unread entries: the waiting count is still max(0, XLEN - pending),
+// whatever Redis reports as its own lag.
+func TestLagAfterTrim(t *testing.T) {
 	ctx := context.Background()
 	q, rdb := setup(t)
 	enqueue(t, q, "a", "b", "c", "d")
-	mustRead(t, q, "c1")
+	mustRead(t, q, "c1") // a pending
 	if err := rdb.XTrimMaxLen(ctx, q.stream, 2).Err(); err != nil {
 		t.Fatal(err)
 	}
-	groups, err := rdb.XInfoGroups(ctx, q.stream).Result()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("raw group lag after trim = %d (-1 means nil)", groups[0].Lag)
-	got, err := q.Lag(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// stream now holds 2 entries, 1 of them delivered-and-pending or trimmed away;
+	// the invariant is lag = max(0, XLEN - pending).
 	xlen := rdb.XLen(ctx, q.stream).Val()
-	if groups[0].Lag < 0 {
-		if got != xlen {
-			t.Fatalf("lag = %d, want XLEN %d", got, xlen)
-		}
-	} else if got != groups[0].Lag {
-		t.Fatalf("lag = %d, want %d", got, groups[0].Lag)
+	lag, pend, err := q.GroupStats(ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestXLenFallbackFunction(t *testing.T) {
-	q, _ := setup(t)
-	enqueue(t, q, "a", "b")
-	n, err := q.xlenFallback(context.Background())
-	if err != nil || n != 2 {
-		t.Fatalf("n=%d err=%v", n, err)
+	want := xlen - pend
+	if want < 0 {
+		want = 0
+	}
+	if lag != want {
+		t.Fatalf("lag = %d, want max(0, XLEN %d - pending %d) = %d", lag, xlen, pend, want)
 	}
 }
 

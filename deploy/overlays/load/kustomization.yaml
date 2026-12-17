@@ -1,0 +1,72 @@
+# 2단계 부하 기준 구성 (§15.1 · §15.3). base 위에 보정한 모의 지연 · MAX_QUEUE=50 · 워커 2 · 모의 백엔드 셋만.
+# 진짜 vLLM 은 없다(ADR-018). overlays/local 은 1단계용이라 건드리지 않는다.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources:
+  - ../../base
+configMapGenerator:
+  - name: worker-backends
+    files:
+      - backends.json
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  # 모의 지연 표(§15.3). env 는 이름으로 병합된다. 슬롯(MOCK_MAX_CONCURRENCY 16)은 base 값 그대로.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-a}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_LATENCY_MS, value: "350"}
+                  - {name: MOCK_LATENCY_JITTER_MS, value: "50"}
+                  - {name: MOCK_PER_TOKEN_MS, value: "10"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-b}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_LATENCY_MS, value: "400"}
+                  - {name: MOCK_LATENCY_JITTER_MS, value: "60"}
+                  - {name: MOCK_PER_TOKEN_MS, value: "10"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-c}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_LATENCY_MS, value: "450"}
+                  - {name: MOCK_LATENCY_JITTER_MS, value: "70"}
+                  - {name: MOCK_PER_TOKEN_MS, value: "10"}
+  # 리틀의 법칙: 천장 25 rps × 대기 2s = 50 (§15.3)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: gateway}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - {name: MAX_QUEUE, value: "50"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        replicas: 2

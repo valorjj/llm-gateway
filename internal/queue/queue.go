@@ -241,48 +241,44 @@ func (q *Queue) Reclaim(ctx context.Context, consumer string, minIdle time.Durat
 	return nil, nil
 }
 
-// GroupStats returns the group's lag (entries not yet delivered) and pending
-// (delivered, not yet acknowledged) counts from one XINFO GROUPS. When Redis
-// cannot compute the lag (reported as -1) lag falls back to XLEN, and when
-// there is no stream/group yet whatever is in the stream is waiting.
+// GroupStats returns the number of waiting entries (lag) and pending entries
+// (delivered, not yet acknowledged).
+//
+// lag = max(0, XLEN - pending). Finished entries are XDELed, so XLEN counts
+// waiting + in-flight entries and subtracting the group's pending leaves the
+// waiting ones. Redis's own XINFO GROUPS "lag" is NOT used: out-of-order XDEL
+// of finished entries makes it nil until the group catches up (ADR-029).
+// When there is no stream or group yet, whatever is in the stream is waiting.
+//
+// yagni: XLEN and XINFO GROUPS are two round trips, not a pipeline or MULTI.
+// A pipeline made go-redis (v9.24.1) open about twice the pool size in
+// connections (TestConnectionsStayFixed), and a read straddling a Done only
+// skews the value by one, which the clamp at 0 absorbs.
 func (q *Queue) GroupStats(ctx context.Context) (lag, pending int64, err error) {
-	groups, err := q.rdb.XInfoGroups(ctx, q.stream).Result()
-	if isNoGroup(err) || (err != nil && strings.Contains(err.Error(), "no such key")) {
-		n, lerr := q.rdb.XLen(ctx, q.stream).Result()
-		if lerr != nil {
-			return 0, 0, fmt.Errorf("queue: xlen: %w", lerr)
-		}
-		return n, 0, nil
-	}
+	n, err := q.rdb.XLen(ctx, q.stream).Result()
 	if err != nil {
+		return 0, 0, fmt.Errorf("queue: xlen: %w", err)
+	}
+	groups, err := q.rdb.XInfoGroups(ctx, q.stream).Result()
+	if err != nil && !isNoGroup(err) && !strings.Contains(err.Error(), "no such key") {
 		return 0, 0, fmt.Errorf("queue: group stats: %w", err)
 	}
 	for _, g := range groups {
-		if g.Name != groupName {
-			continue
+		if g.Name == groupName {
+			pending = g.Pending
+			break
 		}
-		if g.Lag >= 0 {
-			return g.Lag, g.Pending, nil
-		}
-		n, err := q.xlenFallback(ctx)
-		return n, g.Pending, err
 	}
-	n, err := q.xlenFallback(ctx)
-	return n, 0, err
+	if lag = n - pending; lag < 0 {
+		lag = 0
+	}
+	return lag, pending, nil
 }
 
-// Lag is the number of entries not yet delivered to the group (see GroupStats).
+// Lag is the number of waiting entries (see GroupStats).
 func (q *Queue) Lag(ctx context.Context) (int64, error) {
 	lag, _, err := q.GroupStats(ctx)
 	return lag, err
-}
-
-func (q *Queue) xlenFallback(ctx context.Context) (int64, error) {
-	n, err := q.rdb.XLen(ctx, q.stream).Result()
-	if err != nil {
-		return 0, fmt.Errorf("queue: xlen: %w", err)
-	}
-	return n, nil
 }
 
 // DeleteConsumer removes the consumer only if it has no pending entries.

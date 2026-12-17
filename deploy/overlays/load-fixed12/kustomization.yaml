@@ -1,0 +1,12 @@
+# load + 워커 고정 12 (L2 비교용, ADR-016: 12 × 4 = 슬롯 48)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../load
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        replicas: 12
