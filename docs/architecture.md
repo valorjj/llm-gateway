@@ -248,9 +248,11 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_fallbacks_total` | counter · `from` · `to` | worker |
 | `llmgw_worker_breaker_opened_total` | counter · `backend` | worker |
 | `llmgw_worker_reclaimed_total` | counter | worker |
+| `llmgw_worker_consumers_deleted_total` | counter (남은 소비자 정리, 2단계 · ADR-026) | worker |
+| `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total` · `llmgw_gateway_redis_pool_{total,idle}_conns` | counter / gauge (go-redis `PoolStats`, 2단계 · ADR-025) | gateway |
 | `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge | mockllm |
 
-지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 2단계. 1단계는 `/metrics` 가 나오고 값이 맞는지까지만 본다.
+지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 §15.
 
 ## 10. k8s 리소스 (ADR-010)
 
@@ -288,6 +290,7 @@ deploy/
 | Mac (테스트 때만) | **16379** | 통합 테스트용 Redis 컨테이너 (ADR-013) |
 | Mac (port-forward 때만) | 18101–18103 | mock-a/b/c 장애 주입 |
 | Mac (k8s 없이 직접 실행할 때만) | 18001 | worker 지표 |
+| Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
 | 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker 지표 / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
@@ -326,4 +329,78 @@ LLM 요청 처리 시간의 대부분은 백엔드(GPU) 응답을 **기다리는
 | 슬롯 반납 후 최대 200ms 빈틈 | 반납 알림은 2단계 숫자를 보고 정한다 |
 | Redis 재시작 시 진행 중 요청은 504 | 영속성 없음(ADR-010). 그룹은 자동 복구 |
 | 게이트웨이 파드가 죽으면 그 파드의 대기 요청은 사라진다 | 클라이언트 연결도 같이 끊긴다(ADR-014) |
-| 강제 종료된 워커 파드의 소비자 이름이 그룹에 남는다 | 정상 종료는 `DELCONSUMER` 로 지우지만 SIGKILL 은 못 한다(V1 에서 확인: pending 0 인 소비자 5개 잔존). 작업은 회수되니 정확성엔 문제없고, 목록만 길어진다. 정리 방법은 2단계에서 파드가 자주 바뀔 때 정한다 |
+| 강제 종료된 워커 파드의 소비자 이름이 그룹에 남는다 | 정상 종료는 `DELCONSUMER` 로 지우지만 SIGKILL 은 못 한다(V1 에서 확인: pending 0 인 소비자 5개 잔존). 작업은 회수되니 정확성엔 문제없고, 목록만 길어진다. → 2단계에서 회수 루프가 정리한다(ADR-026, §15.6) |
+
+## 15. 2단계: 관측 · 확장 · 부하 측정 (ADR-021 ~ 027)
+
+부하는 **모의 백엔드에만** 건다(ADR-018). 진짜 vLLM 이 있는 `overlays/vllm` 은 이 절과 무관하다.
+
+### 15.1 구성
+
+```
+deploy/
+  monitoring/            # Prometheus 1 · Grafana 1 (ADR-021). 부하 때만 띄운다
+  components/
+    scale-keda/          # worker ScaledObject (redis-streams lagCount)
+    scale-cpu-hpa/       # worker HPA (CPU) — 비교 실험용
+  overlays/
+    load/                # 부하 기준 구성: 보정한 모의 지연(15.3), 워커 고정 2
+    load-hpa/            # load + scale-cpu-hpa
+    load-keda/           # load + scale-keda
+  loadtest/              # k6 Job · 스크립트 ConfigMap (ADR-023)
+```
+
+- `load*` 오버레이는 `local` 과 같은 base 를 쓰고, 백엔드는 mock-a(계층 1) · mock-b · mock-c(계층 2)뿐이다. 확장 장치가 `replicas` 를 맡는 구성(`load-hpa` · `load-keda`)에서는 워커 Deployment 의 `replicas` 를 지워 `kubectl apply` 가 되돌리지 않게 한다.
+- 설치물: KEDA(공식 릴리스 YAML, 버전 고정, ADR-022), metrics-server(CPU HPA 에 필요, 공식 YAML 버전 고정). `TODO(verify)`: OrbStack 에서 metrics-server 가 kubelet TLS 옵션 없이 도는지.
+
+### 15.2 관측 (ADR-021)
+
+- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`(부하가 끝나면 숫자는 문서로 옮긴다). 대상은 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics` 와 kubelet cAdvisor(컨테이너 CPU · 메모리, ClusterRole 로 노드 프록시 읽기). k6 결과를 받으려고 remote write 수신을 켠다. 메모리 한도 512Mi.
+- **Grafana:** 데이터소스와 대시보드 JSON 을 프로비저닝으로 자동 등록. 익명 읽기만, port-forward 로만 연다(§11: 19090 · 13000).
+- **대시보드 한 장 (위에서 아래로 한 시간축):** ① k6 도착률 · 200 · 429 · 5xx ② 클라이언트 p50 · p95 · p99 ③ 큐 lag · 워커 파드 수(`count(up{app="worker"} == 1)`) ④ 워커 CPU(cAdvisor) ⑤ 백엔드별 처리량 · 슬롯 사용 · 폴백 · 회로 ⑥ 게이트웨이 CPU · inflight · Redis 풀 대기(ADR-025).
+
+### 15.3 모의 지연 보정 (ADR-027)
+
+| | 기본 지연 | 지터 | 토큰당 | 계층 | 슬롯 |
+| --- | --- | --- | --- | --- | --- |
+| mock-a | 350ms | 50ms | 10ms | 1 | 16 |
+| mock-b | 400ms | 60ms | 10ms | 2 | 16 |
+| mock-c | 450ms | 70ms | 10ms | 2 | 16 |
+
+- 근거: 진짜 vLLM 연결 확인 몇 건(3 토큰 0.37s, 16 토큰 0.68s, 32 토큰 0.65s). 건수가 적어 근사일 뿐이다.
+- 모의 서버의 완성 토큰 수는 `min(응답 단어 수, max_tokens)` 이고 응답은 사용자 메시지를 되풀이하므로, k6 는 `max_tokens` 이상 단어의 프롬프트를 보낸다. `max_tokens` 는 64 · 128 · 256 을 고르게 섞는다(평균 약 150 토큰).
+- 요청 하나 ≈ 0.35~0.45s + 0.64~2.56s → 평균 약 1.9s. **천장 ≈ 슬롯 48 ÷ 1.9s ≈ 25 rps.** 워커 2개(동시 8) ≈ 4 rps, 워커 12개(동시 48) ≈ 25 rps. ADR-016 의 관계(워커 12 × 4 = 슬롯 48)는 그대로다.
+- `MAX_QUEUE` 는 리틀의 법칙으로 정한다: 대기 시간 ≈ 큐 길이 ÷ 처리량. 천장에서 대기를 2s 안팎으로 묶으려면 25 rps × 2s = **50**. `load*` 오버레이는 `MAX_QUEUE=50`.
+
+### 15.4 확장 (ADR-016, 022, 025)
+
+- **워커 — KEDA `ScaledObject`:** redis-streams 스케일러, 그룹 `workers` 의 `lagCount` 목표 **4**(파드 하나가 한 번에 받는 양 = `WORKER_CONCURRENCY`). `minReplicaCount` 1, `maxReplicaCount` 12, `pollingInterval` 5s, `cooldownPeriod` 60s. lag 는 "여유가 없어 아직 안 읽힌 작업"이라(§3.2) 그대로 "워커가 모자란 정도"다.
+- **워커 — CPU HPA(비교용):** CPU 요청 50m 의 70%, 최소 1 · 최대 12. §13 의 주장대로라면 큐가 쌓여도 거의 늘지 않는다. 실제 CPU 사용률을 함께 그려 판단한다.
+- **워커 — 고정 2(기준선).**
+- **게이트웨이:** 고정 2(ADR-025). 병목이 아님을 15.2 ⑥ 으로 보인다.
+
+### 15.5 부하와 판정 (ADR-023, 024)
+
+k6 는 `grafana/k6` Job(CPU 한도 1, 버전 고정), 도착률 고정(열린 모델), 결과는 Prometheus remote write + Job 로그 요약. 결과 원본은 `loadtest/results/`(git 제외)에 두고 숫자만 문서로 옮긴다.
+
+| 시나리오 | 부하 | 구성 | 보려는 것 |
+| --- | --- | --- | --- |
+| L1 계단 | 2 → 6 → 12 → 18 → 24 rps, 단계마다 3분 | 고정 2 · CPU HPA · KEDA | 처리량이 워커 수를 따라가는가, 구성별 p95 · 429 |
+| L2 급증 | 3 rps 2분 → 20 rps 5분 → 3 rps 3분 | 고정 2 · CPU HPA · KEDA | 확장 · 축소 반응 시간, 축소 중 5xx |
+| L3 천장 위 | 40 rps 3분 | KEDA | 넘친 만큼 빠른 429, 수용된 요청의 p95 유지 |
+| L4 장애 중 부하 | 15 rps 6분, 2분째 mock-a `fail_rate=1` · 4분째 해제 | KEDA | 폴백 · 회로 · 회복이 부하 중에도 5xx 없이 |
+
+**판정 기준 (부하 전에 고정, ADR-024):**
+
+1. **천장 아래(≤ 20 rps), KEDA, 확장이 끝난 구간:** 5xx 0.1% 미만, 429 0, 수용된 요청 p95 ≤ 4s · p99 ≤ 6s.
+2. **천장 위(L3):** 5xx 0.1% 미만. 넘친 요청은 429 로 빨리 거절(429 의 p95 ≤ 100ms). 수용된 요청 p95 ≤ 4s + 2s(큐 대기 상한, 15.3).
+3. **확장 반응(L2, KEDA):** 급증 시작 → 첫 새 워커 Ready ≤ 30s, p95 가 기준 1 로 돌아오기까지 ≤ 90s. 축소 중 5xx 0(우아한 종료).
+4. **비교(L1 · L2):** 같은 부하에서 KEDA 의 처리량이 고정 2 보다 높고, CPU HPA 는 lag 가 쌓여도 덜 늘어남을 CPU 사용률과 함께 보인다(§13).
+5. **게이트웨이(ADR-025):** 전 구간에서 게이트웨이 CPU 가 한도의 50% 미만, Redis 풀 대기(timeouts) 0.
+
+기준을 못 넘으면 고치지 않고 그대로 적은 뒤, 원인과 다음 조치를 따로 정한다.
+
+### 15.6 남은 소비자 정리 (ADR-026)
+
+회수 루프가 1분마다 `XINFO CONSUMERS` 를 보고, pending 0 이고 오래(10분) 조용한 소비자를 `delconsumer.lua`(pending 0 일 때만 지움)로 지운다. 지운 수는 `llmgw_worker_consumers_deleted_total`. `TODO(verify)`: 판단 기준을 `idle` 로 할지 `inactive` 로 할지.
+
