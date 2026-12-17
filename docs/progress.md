@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — 3단계 설계와 T14 CI
+- **한 일:** 3단계 결정 ADR-031(GHCR) · 032(CI 가 태그 커밋) · 033(Argo CD 전체 설치, 필요할 때만), architecture §16. T14 로 GitHub Actions(test → 다중 아키텍처 이미지 → gitops 태그 커밋), gitops 오버레이, Dockerfile 교차 컴파일. 상세는 `docs/sessions/T14.md`.
+- **검증 결과:** 로컬 — `docker build` · `buildx --platform linux/amd64,linux/arm64` 성공, gitops 렌더 이미지 5개 GHCR, 로컬 배포 `readyz 200`. GitHub 실행은 아직.
+- **다음 할 일:** 푸시 → CI 실행 확인 → GHCR 패키지 공개(사용자) → T15(Argo CD).
+
 ## 2026-12-17 — V3 측정과 2단계 마감 (ADR-030)
 - **한 일:** L1 × {고정 2, CPU HPA, KEDA}, L2 × {고정 2, CPU HPA, KEDA, 고정 12} 7런(V3). 결과를 architecture §13 에 표로 옮김. 사용자 결정으로 V4 와 무효 런 재측정은 하지 않고 2단계를 닫음(ADR-030). k6 VU 상한(느린 구성 dropped)과 교차 확인 쿼리를 고침.
 - **검증 결과:** KEDA L1 처리량 12.3 rps(고정 2 의 3.2배, CPU HPA 의 5.8배), CPU HPA 확장 0회(워커 CPU 최대 0.004 코어). KEDA L2 = 고정 12 처리량의 96%, pod-seconds 48%. 5xx 모든 런 0. L2 고정 2 · CPU HPA 는 dropped 로 무효. k6 수정은 `k6 inspect` 로 VU 값만 확인(`TODO(verify)`: 긴 런).

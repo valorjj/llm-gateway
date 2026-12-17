@@ -1,0 +1,10 @@
+# Argo CD 가 동기화하는 오버레이(§16.2). 모의 서버 구성(local) 위에 이미지만 GHCR 로 바꾼다.
+# newTag 는 CI 의 bump 잡이 커밋 SHA 로 덮어쓴다(ADR-032). 손으로 고치지 않는다.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../local
+images:
+  - name: llm-gateway
+    newName: ghcr.io/valorjj/llm-gateway
+    newTag: 8644bb772168071b3618a4093e291a16051dce8e

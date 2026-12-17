@@ -1,0 +1,99 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    # 봇 커밋(gitops 태그)과 문서만 바뀐 푸시로는 다시 돌지 않는다(ADR-032).
+    paths-ignore:
+      - "deploy/overlays/gitops/**"
+      - "docs/**"
+      - "**.md"
+  pull_request:
+
+permissions:
+  contents: read
+
+# 같은 브랜치의 실행은 한 줄로 세운다. 진행 중인 실행은 끊지 않는다(bump 도중 중단 방지).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7.4
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      TEST_REDIS_ADDR: localhost:6379
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "gofmt 필요:"; echo "$out"; exit 1; fi
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  image:
+    # main 푸시만. PR 에서는 이미지를 만들지 않는다.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: 이미지 이름(소문자)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+
+  bump:
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # 이 커밋(분리된 HEAD)이 아니라 main 끝에서 시작해 그 위에 태그 커밋을 얹는다.
+      # 실행은 concurrency 로 순서대로라, 뒤 커밋의 bump 가 늘 나중에 덮어쓴다.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - name: gitops 오버레이 newTag 를 이 커밋 SHA 로
+        # yq 대신 sed: 러너에 yq 가 있다는 것을 이 저장소에서 확인하지 못했고,
+        # newTag 는 한 줄이라 고정 형식 치환이 충분하다. 바뀌지 않으면 grep 이 실패한다.
+        run: |
+          f=deploy/overlays/gitops/kustomization.yaml
+          sed -i -E "s/^(    newTag: ).*/\1${GITHUB_SHA}/" "$f"
+          grep -q "newTag: ${GITHUB_SHA}$" "$f"
+      - name: 커밋 · 푸시
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet; then echo "변경 없음"; exit 0; fi
+          git add deploy/overlays/gitops/kustomization.yaml
+          git commit -m "chore: gitops 이미지 태그를 ${GITHUB_SHA::7} 로"
+          # 사이에 다른 푸시가 있었으면 따라잡고 올린다.
+          git pull --rebase origin main
+          git push origin HEAD:main
