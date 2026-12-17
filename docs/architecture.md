@@ -302,6 +302,7 @@ deploy/
 | Mac (k8s 없이 직접 실행할 때만) | 18001 | worker 지표 |
 | Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
 | Mac (`scripts/loadtest.sh` 판정 때만, 잠깐) | **19190** | Prometheus port-forward (손으로 연 19090 과 겹치지 않게) |
+| Mac (port-forward 때만) | **18443** | Argo CD 웹 UI (3단계, §16). 파드 안은 443 |
 | 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker 지표 / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
@@ -450,3 +451,31 @@ deploy/
 
 - **기준은 `idle`(마지막 접근 이후 시간)이다. `inactive`(마지막 *성공한* 읽기)는 쓰지 않는다.** Redis 7.4 에서 관찰: 빈 큐에서 `XREADGROUP BLOCK` 이 시간 초과만 반복하는 살아 있는 소비자는 `idle` ≈ 1s 이하로 계속 초기화되고 `inactive` 는 -1(성공한 읽기 없음)이다. `inactive` 를 쓰면 일이 없을 뿐인 살아 있는 소비자(와 -1 인 새 소비자)를 지우게 된다. 프로세스가 사라진 소비자만 `idle` 이 계속 커진다.
 - **BLOCK 중 삭제(R2 10번, 확인함):** `XREADGROUP BLOCK` 으로 기다리는 소비자를 `XGROUP DELCONSUMER`(`DeleteConsumer`)로 지운 뒤 작업을 넣으면, 그 블록된 읽기가 작업을 정상으로 받고 소비자는 다시 만들어진다(관찰: 작업 1개, 두 번째 전달 없음, pending 1). 작업 유실 · 이중 처리가 없다. (`TestDeleteConsumerWhileBlocked`)
+
+## 16. 3단계: CI · GitOps 배포 (ADR-031 ~ 033)
+
+```mermaid
+flowchart LR
+  dev[Mac 한 대<br/>git push] --> gh[GitHub main]
+  gh --> ci{{GitHub Actions}}
+  ci -->|1 gofmt · vet · test -race<br/>Redis 서비스 컨테이너| ci
+  ci -->|2 이미지 amd64 · arm64| ghcr[(GHCR<br/>ghcr.io/저장소:SHA)]
+  ci -->|3 overlays/gitops 의 newTag 커밋| gh
+  argo[Argo CD<br/>OrbStack k8s] -->|감시 · 동기화| gh
+  argo -->|apply| ns[llm-gateway 네임스페이스]
+  ns -->|이미지 받기| ghcr
+```
+
+### 16.1 CI (`.github/workflows/ci.yml`)
+- **언제:** `main` 푸시와 PR. `main` 푸시 중 `deploy/overlays/gitops/**` · `docs/**` · `*.md` 만 바뀐 것은 무시한다(봇 커밋으로 다시 돌지 않게. `GITHUB_TOKEN` 으로 만든 푸시는 원래 워크플로를 부르지 않지만 이중으로 막는다).
+- **test:** `go.mod` 의 Go 버전, `gofmt -l` 이 비어야 함, `go vet ./...`, `go test -race ./...`. Redis 는 서비스 컨테이너(`redis:7.4`)로 띄우고 `TEST_REDIS_ADDR` 로 넘긴다 — 로컬의 16379 컨테이너와 같은 역할(ADR-013).
+- **image (main 푸시만, test 통과 뒤):** `ghcr.io/<저장소>:<커밋 SHA>` 로 `linux/amd64` · `linux/arm64` 이미지를 푸시한다. Mac 한 대(Apple Silicon)의 OrbStack 은 arm64 라 둘 다 필요하다. Go 는 교차 컴파일이 되므로 Dockerfile 빌드 단계를 `--platform=$BUILDPLATFORM` 으로 두고 `GOARCH=$TARGETARCH` 로 빌드한다(QEMU 에뮬레이션 없이 빠르다).
+- **bump (image 뒤):** `deploy/overlays/gitops/kustomization.yaml` 의 `images[].newTag` 를 커밋 SHA 로 바꿔 커밋 · 푸시한다(ADR-032). 동시 실행은 `concurrency` 로 한 줄 세운다.
+- **권한:** 워크플로 기본은 `contents: read`, image 잡만 `packages: write`, bump 잡만 `contents: write`. 외부 액션은 커밋 SHA 로 고정하고 버전을 주석으로 적는다.
+- **처음 한 번 사용자가:** GHCR 패키지는 처음 푸시되면 비공개로 생긴다. GitHub 패키지 설정에서 공개로 바꿔야 클러스터가 인증 없이 받는다.
+
+### 16.2 GitOps 배포 (Argo CD)
+- `deploy/overlays/gitops/`: `overlays/local`(모의 서버만) 위에 이미지만 `ghcr.io/<저장소>` 로 바꾼다. 진짜 vLLM · 부하 구성은 Argo CD 로 배포하지 않는다(Secret 을 git 에 둘 수 없고, 부하는 측정 때만).
+- `deploy/argocd/application.yaml`: 저장소 `main` 의 `deploy/overlays/gitops` 를 `llm-gateway` 네임스페이스로. 자동 동기화 · `prune` · `selfHeal`.
+- `scripts/argocd.sh up | down | ui`: 버전 고정 설치(ADR-033, dex · notifications 0개) → Application 적용 / 삭제 / 18443 port-forward. 확인할 때만 켠다.
+- **로컬 배포와 같이 쓰지 않는다:** Argo CD 가 켜져 있으면 `selfHeal` 이 `deploy-local.sh` 의 변경을 되돌린다. 부하 측정 · vLLM 연결 때는 `argocd.sh down` 뒤에 `deploy-local.sh` 를 쓴다.

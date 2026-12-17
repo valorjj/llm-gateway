@@ -352,4 +352,38 @@ R2 설계 리뷰(끝남, ADR-028)
 ## 3단계 (윤곽)
 
 - **2단계:** 아래 「2단계 태스크」로 옮김.
-- **3단계:** GitHub Actions(테스트 + Redis 서비스 컨테이너, 이미지 빌드) → Argo CD(`deploy/` 를 바라봄) → 소개 README(구성도 · 숫자 · 설계 판단).
+- **3단계:** 아래 「3단계 태스크」.
+
+## 3단계 태스크 (설계: architecture §16, ADR-031 ~ 033)
+
+순서: T14 → (메인: 푸시 승인, 사용자: GHCR 패키지 공개 전환) → T15 → D1. T15 의 설치 · 스크립트 부분은 T14 와 파일이 겹치지 않아 먼저 해도 되지만, 끝-끝 확인은 T14 가 푸시된 뒤다.
+
+### T14 GitHub Actions CI · 다중 아키텍처 이미지 · 태그 커밋
+- **목표:** §16.1 그대로. `main` 푸시 한 번으로 테스트 → GHCR 이미지 → gitops 오버레이 태그 커밋이 이어진다.
+- **만들 것:** `.github/workflows/ci.yml`, `deploy/overlays/gitops/kustomization.yaml`(`../local` + `images: [{name: llm-gateway, newName: ghcr.io/<저장소 소문자>, newTag: <지금 HEAD SHA>}]`).
+- **고칠 것:** `Dockerfile`(빌드 단계 `FROM --platform=$BUILDPLATFORM`, `ARG TARGETOS TARGETARCH`, `GOOS`/`GOARCH` 지정. 로컬 `docker build` 결과는 그대로여야 한다), architecture §16.1(다른 점이 생기면).
+- **건드리지 말 것:** `deploy/base` · 다른 오버레이 · `scripts/deploy-local.sh` · Go 코드.
+- **규칙:** 외부 액션은 커밋 SHA 고정 + `# vX.Y.Z` 주석(고른 버전과 근거를 보고에). 태그 바꾸기는 러너에 있는 도구로(`yq` 등, 있다는 근거를 보고에 — 없으면 `sed` 로, 이유를 주석). 비밀값 · 개인 정보 없음.
+- **검증:**
+  1. `docker build -t llm-gateway:dev .` 성공, `scripts/deploy-local.sh local` 뒤 `curl localhost:18000/readyz` → 200.
+  2. `docker buildx build --platform linux/amd64,linux/arm64 .` 성공(푸시 없이).
+  3. `kubectl kustomize deploy/overlays/gitops` 의 우리 이미지가 모두 `ghcr.io/…:<SHA>`, redis 는 그대로.
+  4. 워크플로 YAML 이 파싱되고(`python3` 에 yaml 이 없으면 `ruby -ryaml`), 잡 의존 · 권한 · 경로 필터가 §16.1 과 같다는 것을 보고에 표로.
+  5. 실제 GitHub 실행은 메인이 푸시 승인을 받은 뒤 확인한다(서브는 푸시하지 않음).
+- **범위 밖:** Argo CD, README.
+
+### T15 Argo CD 설치 · Application · 스크립트
+- **목표:** §16.2 그대로. `scripts/argocd.sh up` 한 줄로 Argo CD 가 GitHub `main` 의 gitops 오버레이를 동기화해 GHCR 이미지로 앱이 뜬다.
+- **만들 것:** `deploy/addons/argocd/<버전>.yaml`(공식 `install.yaml` 그대로, 버전 고정 규칙), 필요하면 같은 폴더의 `kustomization.yaml`(dex · notifications `replicas: 0` 패치, 원본은 그대로), `deploy/argocd/application.yaml`, `scripts/argocd.sh up|down|ui`.
+- **고칠 것:** architecture §16.2(다른 점), §11(18443 이 실제와 다르면).
+- **건드리지 말 것:** `deploy/base` · 다른 오버레이 · `.github/**` · `deploy/overlays/gitops/**`(T14 소유).
+- **검증:** (T14 가 푸시되고 CI 가 초록인 뒤)
+  1. `scripts/argocd.sh up` → Application `Synced` · `Healthy`.
+  2. 우리 Deployment 다섯 개의 이미지가 gitops 오버레이의 `ghcr.io/…:<SHA>` 와 같다.
+  3. `curl localhost:18000/v1/chat/completions`(모델 `llmgw-default`) → 200.
+  4. 게이트웨이 Deployment 의 `replicas` 를 손으로 바꾸면 `selfHeal` 로 되돌아온다.
+  5. `scripts/argocd.sh down` 뒤 `argocd` 네임스페이스가 없다. 켜져 있을 때 Argo CD 파드 메모리 합계(`kubectl top pods -n argocd`)를 보고에.
+- **범위 밖:** Image Updater, 알림, SSO.
+
+### D1 소개 README
+- T15 뒤에 명세를 쓴다(구성도 · §13 숫자 · 설계 판단 몇 개 · 실행 방법 · Argo CD 화면 캡처).
