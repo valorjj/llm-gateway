@@ -472,7 +472,7 @@ flowchart LR
 - **image (main 푸시만, test 통과 뒤):** `ghcr.io/<저장소>:<커밋 SHA>` 로 `linux/amd64` · `linux/arm64` 이미지를 푸시한다. Mac 한 대(Apple Silicon)의 OrbStack 은 arm64 라 둘 다 필요하다. Go 는 교차 컴파일이 되므로 Dockerfile 빌드 단계를 `--platform=$BUILDPLATFORM` 으로 두고 `GOARCH=$TARGETARCH` 로 빌드한다(QEMU 에뮬레이션 없이 빠르다).
 - **bump (image 뒤):** `deploy/overlays/gitops/kustomization.yaml` 의 `images[].newTag` 를 커밋 SHA 로 바꿔 커밋 · 푸시한다(ADR-032). 동시 실행은 `concurrency` 로 한 줄 세운다.
 - **권한:** 워크플로 기본은 `contents: read`, image 잡만 `packages: write`, bump 잡만 `contents: write`. 외부 액션은 커밋 SHA 로 고정하고 버전을 주석으로 적는다.
-- **처음 한 번 사용자가:** GHCR 패키지는 처음 푸시되면 비공개로 생긴다. GitHub 패키지 설정에서 공개로 바꿔야 클러스터가 인증 없이 받는다.
+- **GHCR 공개 여부:** 첫 실행(2026-12-17) 뒤 인증 없이 이미지 매니페스트를 받을 수 있었다(공개 저장소에 연결된 패키지). 따로 공개로 바꾸는 단계는 필요 없었다.
 
 ### 16.2 GitOps 배포 (Argo CD)
 - `deploy/overlays/gitops/`: `overlays/local`(모의 서버만) 위에 이미지만 `ghcr.io/<저장소>` 로 바꾼다. 진짜 vLLM · 부하 구성은 Argo CD 로 배포하지 않는다(Secret 을 git 에 둘 수 없고, 부하는 측정 때만).
