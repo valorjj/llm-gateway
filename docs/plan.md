@@ -200,13 +200,29 @@
 - 연결 확인은 메인이 했다(ADR-018): `/v1/models` 200, 짧은 채팅 1건 200 · 0.37s, 인증 없음, 컨텍스트 4096.
 - **진짜 vLLM 에는 부하를 주지 않는다**(ADR-018 제약). 동시 요청 측정 · k6 는 모의 백엔드로만. 그래서 원래 계획한 S1(동시 1 · 4 · 8 · 16 측정)은 하지 않는다.
 
-### 결정 질문 (하나씩)
-- vLLM 의 계층과 `max_concurrency`(운영과 함께 쓰므로 작게), 모의 서버의 계층 재배치, ADR-016 용량 관계 갱신.
-- 서빙 모델 이름: 진짜 vLLM 의 서빙 이름은 다른 프로젝트의 것이라 저장소에 적지 않는다 → `BACKENDS` 의 `model` 을 환경변수에서 읽는 방법(예: `model_env`)이 필요하다.
-- k8s 파드에서 모델 서버 PC 로 닿는지는 T9 검증 조건으로 확인한다.
+### 결정 (끝남)
+- ADR-019: 진짜 vLLM 은 별도 오버레이 `deploy/overlays/vllm` 에만. `overlays/local` 은 모의 서버만(부하용).
+- ADR-020: `BACKENDS` 에 `model_env`. 서빙 이름은 `.env` 의 `VLLM_MODEL` 로만.
 
-### T9 vLLM 연결 · V2 클러스터 검증
-결정 뒤에 명세를 쓴다(Secret 은 `.env` 에서 `kubectl create secret` 으로만, 매니페스트 커밋 금지).
+### T9 진짜 vLLM 연결 (`model_env` · `overlays/vllm`)
+- **목표:** 모의 서버와 같은 인터페이스로 진짜 vLLM 을 계층 1 에 붙이되, 주소와 서빙 이름은 저장소에 남기지 않는다.
+- **만들 것 / 고칠 것:**
+  - `internal/backend/backend.go` · `backend_test.go`: `model_env` 추가. `model` 과 `model_env` 는 정확히 하나. 값이 비면 키 이름만 담은 오류(값은 넣지 않음). 표 주도 테스트로 둘 다 · 둘 다 없음 · 빈 값 · 정상.
+  - `deploy/overlays/vllm/{kustomization.yaml,backends.json}`: `../../base` 위에 `vllm`(계층 1, `max_concurrency` 2, `url_env: VLLM_URL`, `model_env: VLLM_MODEL`) + mock-a · mock-b · mock-c(계층 2). 워커에 Secret `llm-gateway-vllm` 의 `VLLM_URL` · `VLLM_MODEL` 을 `secretKeyRef` 로 넣는 패치.
+  - `scripts/deploy-local.sh`: 인자로 오버레이 이름(`local` 기본, `vllm`). `vllm` 이면 `.env` 에서 두 값을 읽어 `kubectl create secret generic … --dry-run=client -o yaml | kubectl apply -f -` 로 Secret 을 만든다(값을 출력하지 않음, Secret 매니페스트 파일을 만들지 않음).
+  - `.env.example`: `VLLM_MODEL` 키(메인이 이미 추가). `architecture.md` §8 `BACKENDS` 규칙 · §10 오버레이 두 개.
+- **건드리지 말 것:** `deploy/overlays/local`(모의 서버만 그대로), 다른 Go 패키지.
+- **검증 조건:**
+  1. `go test -race ./internal/backend/...` · `go vet ./...` · `gofmt -l .` 깨끗.
+  2. `kubectl kustomize deploy/overlays/local` 출력에 `vllm` · `VLLM_` 가 **없다**(부하 구성에 진짜 vLLM 이 구조적으로 없음).
+  3. `kubectl kustomize deploy/overlays/vllm` 출력에 주소 · 서빙 이름 값이 **없다**(`.env` 값으로 grep, 값은 출력하지 않음).
+  4. OrbStack k8s 에 `vllm` 오버레이 배포 → 파드 Ready → 게이트웨이로 짧은 요청 1건이 200 이고 `X-LLMGW-Backend: vllm`(k8s 파드에서 모델 서버 PC 로 닿는지 확인).
+  5. `git status` 에 Secret 파일 · `.env` 가 없다.
+- **진짜 vLLM 요청 상한(ADR-018):** 이 태스크 전체에서 vLLM 으로 가는 요청 10건 이하, 동시 2 이하, `max_tokens` 32 이하.
+- **범위 밖:** 폴백 시연(→ V2), 부하 측정(2단계, 모의만), 인증 헤더(지금 vLLM 은 인증 없음).
+
+### V2 진짜 vLLM 폴백 시연 (T9 뒤)
+- vLLM 계층 1 에서 응답 → 동시 3건이면 2건 vLLM · 1건 모의(계층 2 로 넘침) → Secret 의 `VLLM_URL` 을 닫힌 포트로 바꿔 워커 재시작 → 회로가 열리고 모의로 폴백(5xx 0) → 원래 값으로 복구 → 다시 vLLM. 진짜 vLLM 요청은 합계 10건 이하. 끝나면 네임스페이스를 지우고 k8s 를 끈다.
 
 ## 2 · 3단계 (윤곽, 1단계 끝나고 쪼갠다)
 
