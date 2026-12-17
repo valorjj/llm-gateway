@@ -16,7 +16,8 @@ c1_requests: sum(increase(llmgw_gateway_requests_total[{D}s]))
 c1_requests_200: sum(increase(llmgw_gateway_requests_total{code="200"}[{D}s])) or vector(0)
 #
 # 교차 확인(명세 검증 3) — 런마다 네임스페이스가 새라 게이트웨이 카운터는 0 에서 시작한다. 끝 시각의 누적값끼리 비교
-x_k6_reqs: sum(k6_http_reqs_total{testid="{TID}"})
+# k6 는 단계(stage)마다 시계열이 따로라, 끝난 단계는 5분 뒤 순간 조회에서 빠진다(V3) → 구간 안 마지막 값을 더한다
+x_k6_reqs: sum(max_over_time(k6_http_reqs_total{testid="{TID}"}[{D}s]))
 x_gw_reqs: sum(llmgw_gateway_requests_total)
 #
 # 기준 4 — 비교용 원값(런 사이 비교는 메인/V 가). 워커 수 = count(up == 1), 파드초 = 5s 표본 합 × 5

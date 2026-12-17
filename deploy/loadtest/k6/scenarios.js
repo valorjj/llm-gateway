@@ -11,7 +11,10 @@ const MODEL = __ENV.MODEL_NAME || 'llmgw-default';
 const SCENARIO = __ENV.SCENARIO || 'SMOKE';
 const TESTID = __ENV.TESTID || 'manual';
 const MOCK_A = __ENV.MOCK_A || 'http://mock-a:8000';
-const MAX_RESP_S = 8; // 최대 응답 시간(풀 VU 계산용, §15.5)
+const MAX_RESP_S = 8; // 정상 구성의 최대 응답 시간 — 미리 만드는 VU 수(§15.5)
+// 느린 구성(워커 1~2)에서는 수용된 요청이 큐에서 20초 넘게 기다린다. VU 가 모자라면 k6 가 요청을
+// 보내지 못해(dropped) 런이 무효가 되므로(V3), 상한은 k6 요청 시간 초과(30s) 기준으로 잡고 필요할 때만 늘린다.
+const HTTP_TIMEOUT_S = 30;
 
 // [이름, 도착률 rps, 길이 초]. 앞 단계가 끝나면 다음 단계가 시작한다.
 const PLANS = {
@@ -30,11 +33,12 @@ const stages = [];
 let offset = 0;
 for (const [name, rate, dur] of plan) {
   const vus = Math.ceil(rate * MAX_RESP_S * 1.5);
+  const maxVUs = Math.ceil(rate * HTTP_TIMEOUT_S * 1.2);
   scenarios[name] = {
     executor: 'constant-arrival-rate',
     exec: 'chat',
     rate, timeUnit: '1s', duration: `${dur}s`, startTime: `${offset}s`,
-    preAllocatedVUs: vus, maxVUs: vus,
+    preAllocatedVUs: vus, maxVUs,
     tags: { stage: name },
   };
   stages.push({ name, rps: rate, start_s: offset, end_s: offset + dur });
@@ -84,7 +88,7 @@ export function chat() {
   });
   const res = http.post(`${TARGET}/v1/chat/completions`, body, {
     headers: { 'Content-Type': 'application/json' },
-    timeout: '30s',
+    timeout: `${HTTP_TIMEOUT_S}s`,
   });
   if (res.status === 200) { c200.add(1); lat200.add(res.timings.duration); }
   else if (res.status === 429) c429.add(1);

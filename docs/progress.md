@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-17 — V3 측정과 2단계 마감 (ADR-030)
+- **한 일:** L1 × {고정 2, CPU HPA, KEDA}, L2 × {고정 2, CPU HPA, KEDA, 고정 12} 7런(V3). 결과를 architecture §13 에 표로 옮김. 사용자 결정으로 V4 와 무효 런 재측정은 하지 않고 2단계를 닫음(ADR-030). k6 VU 상한(느린 구성 dropped)과 교차 확인 쿼리를 고침.
+- **검증 결과:** KEDA L1 처리량 12.3 rps(고정 2 의 3.2배, CPU HPA 의 5.8배), CPU HPA 확장 0회(워커 CPU 최대 0.004 코어). KEDA L2 = 고정 12 처리량의 96%, pod-seconds 48%. 5xx 모든 런 0. L2 고정 2 · CPU HPA 는 dropped 로 무효. k6 수정은 `k6 inspect` 로 VU 값만 확인(`TODO(verify)`: 긴 런).
+- **다음 할 일:** 3단계 설계 — GitHub Actions CI → Argo CD → README.
+
 ## 2026-12-17 — T13 k6 Job · 런 스크립트
 - **한 일:** k6 2.4.0 Job · 시나리오 SMOKE · L1~L5, `scripts/loadtest.sh <구성> <시나리오>` 한 줄로 배포 → 부하 → 결과 → 판정(`verdict.json`). 메인이 판정 쿼리 2건(평균 · 큐 최대)과 HPA 대기 조건을 고침. 상세는 `docs/sessions/T13.md`.
 - **검증 결과:** SMOKE 를 `load` · `load-keda` · `load-hpa` 에서 — 모두 200 약 120 · 5xx 0 · 429 0 · dropped 0, 판정 0 · 1 · 6 통과, k6 ↔ 게이트웨이 건수 차이 0%.

@@ -339,12 +339,12 @@ R2 설계 리뷰(끝남, ADR-028)
   5. `git status` 에 `loadtest/results/` 가 나오지 않음(.gitignore).
 - **범위 밖:** L1~L5 정식 실행과 해석(V3 · V4).
 
-### V3 L1 · L2 구성별 측정 (기준선 · 비교)
+### V3 L1 · L2 구성별 측정 (기준선 · 비교) — 끝 (결과: architecture §13)
 - **선행:** T13. 관측 스택 · 애드온 켬.
 - **실행:** `scripts/loadtest.sh` 로 L1 × {load, load-hpa, load-keda}, L2 × {load, load-hpa, load-keda, load-fixed12}. 런 사이 2분 쉼. 무효 조건(§15.5 기준 0)에 걸리면 한 번만 다시.
 - **보고:** 런마다 run_id · `summary.json` 요점 · `verdict.json` 의 기준 1 · 3 · 4 · 6 통과/실패와 숫자, 워커 수 시간표(Prometheus 쿼리 결과), pod-seconds. 대시보드 캡처(노드 이름 · IP 없게) 경로. 파일은 바꾸지 않는다(결과는 git 제외 폴더).
 
-### V4 L3 · L4 · L5 (KEDA)
+### V4 L3 · L4 · L5 (KEDA) — 하지 않음 (ADR-030)
 - **선행:** V3.
 - **실행:** `load-keda` 에서 L3 · L4 · L5. 
 - **보고:** 기준 2 · 5 · 6 과 L4 의 폴백 · 회로 열림/닫힘 시각, 5xx 수. V3 와 같은 형식. 끝나면 네임스페이스 · 관측 · 애드온을 내리고 k8s 를 끌지 메인에 묻는다.
