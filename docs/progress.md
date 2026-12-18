@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-18 — D1 소개 README
+- **한 일:** 결과 표현을 표 + mermaid 그래프로 정함(ADR-034). D1 으로 README 완성 — 핵심 결과 · 구성도 · V3 표와 그래프 셋 · 설계 판단 5개 · 실행 방법 · 한계. 상세는 `docs/sessions/D1.md`.
+- **검증 결과:** 링크 5/6 존재(캡처 그림만 대기), 표 5행 §13 과 동일, README 의 실행 명령 그대로 실행(curl 200, Argo CD `Synced/Healthy` → down 깨끗), `go test -race ./...` 전부 ok, 공개 규칙 grep 0건.
+- **다음 할 일:** 푸시 → GitHub 에서 mermaid 렌더 확인 → 사용자가 Argo CD 캡처(`docs/images/argocd.png`) → 3단계 마감.
+
 ## 2026-12-18 — T14 첫 CI 실행과 T15 Argo CD
 - **한 일:** 푸시 뒤 첫 CI(test → image → bump) 성공, 봇이 gitops 태그 커밋. GHCR 이미지는 따로 공개하지 않아도 인증 없이 받아짐. T15 로 Argo CD v3.6.7 설치 · Application · `scripts/argocd.sh`. 상세는 `docs/sessions/T15.md`.
 - **검증 결과:** `argocd.sh up` 37초 → `Synced/Healthy`, 이미지 5개 = gitops 태그, chat 200, selfHeal 2→5→2 1초, `down` 70초 뒤 네임스페이스 · CRD · ClusterRole 0. Argo CD 메모리 245 ~ 318Mi.

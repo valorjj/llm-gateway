@@ -385,7 +385,7 @@ R2 설계 리뷰(끝남, ADR-028)
   5. `scripts/argocd.sh down` 뒤 `argocd` 네임스페이스가 없다. 켜져 있을 때 Argo CD 파드 메모리 합계(`kubectl top pods -n argocd`)를 보고에.
 - **범위 밖:** Image Updater, 알림, SSO.
 
-### D1 소개 README
+### D1 소개 README — 끝 (기록: `docs/sessions/D1.md`)
 - **목표:** 저장소를 처음 본 사람(채용 담당 · 면접관)이 README 한 장으로 "무엇을 · 왜 · 어떻게 만들었고 · 무엇을 쟀는지" 를 3분 안에 알고, 직접 띄워 볼 수 있다.
 - **고칠 것:** `README.md`(지금의 "작성 중" 안내와 TODO 주석을 없애고 새로 쓴다). 숫자 · 설명이 architecture 와 다르면 README 가 아니라 **보고에 적는다**(architecture 가 기준).
 - **만들 것:** 없음. 캡처 그림은 사용자가 `docs/images/argocd.png` 로 넣는다(ADR-034). README 는 이 경로를 미리 가리킨다.
