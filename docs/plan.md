@@ -497,7 +497,7 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 - **스트림 시도:** 후보 · 슬롯 · 폴백 루프는 지금과 같고 `Chat` 대신 `ChatStream` 을 부른다.
   - 첫 조각까지: 시간 상한 `min(ATTEMPT_TIMEOUT, 마감까지 남은 시간)`. 이 구간의 실패 · 타임아웃만 지금처럼 폴백하고 회로 실패로 센다(마감 때문에 잘린 타임아웃은 지금처럼 빼고).
   - 첫 조각을 받으면 폴백하지 않는다. 조각마다 `PushChunk`(`Seq` 0 에 `Backend` · `Attempts`, epoch = `Deliveries`). 조각 사이 `STREAM_IDLE_TIMEOUT`, 백엔드 호출 시작부터 `STREAM_MAX_DURATION` 상한. 작업 마감(`deadline_ms`)은 첫 조각 뒤에는 자르지 않는다(ADR-042).
-  - 끝: `io.EOF` → `end`. `ErrStreamBroken` · 읽기 오류 → `abort` + 회로 실패. 무소식 · 전체 상한 → `abort`, 회로 실패 아님. 취소 → 넣지 않음. 어느 경우든 슬롯을 돌려주고 `Done`.
+  - 끝: `io.EOF` → `end`(순번은 마지막 조각 `Seq` + 1, T16 의 수신 규칙). `ErrStreamBroken` · 읽기 오류 → `abort` + 회로 실패. 무소식 · 전체 상한 → `abort`, 회로 실패 아님. 취소 → 넣지 않음. 어느 경우든 슬롯을 돌려주고 `Done`.
   - `PushChunk` 가 실패하면 그 스트림을 멈추고 작업을 남긴다(회수되면 3번 규칙으로 `abort`).
 - **지표:** `llmgw_worker_stream_ttft_seconds{backend}`(백엔드 호출 → 첫 조각, ADR-047, 버킷 0.05 ~ 30s) · `llmgw_worker_stream_chunks_total{backend}` · `llmgw_worker_stream_redis_pushes_total`(ADR-039) · `llmgw_worker_cancelled_total{phase}`(`queued` · `waiting`(첫 조각 전) · `streaming`) · `llmgw_worker_jobs_total{outcome}` 에 `cancelled` · `stream_broken` · `unsupported_version` 추가.
 - **건드리지 말 것:** `internal/{queue,reply,slots,backend,mockllm,openai,gateway,e2e}`(T16 · T17 의 API 가 모자라면 고치지 말고 보고), `deploy/**`, `docs/architecture.md`.
@@ -520,6 +520,7 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 - **선행:** T16 · T17 커밋(T18 과 병렬).
 - **목표:** 게이트웨이가 `stream: true` 를 받아 SSE 로 흘려보내고, 응답을 끝까지 받지 못하고 나가면 취소 키를 남긴다(스트리밍 · 비스트리밍 모두).
 - **고칠 것:**
+  - T17 뒤 메인이 넣은 임시 거절(`gateway.go` 의 `TODO(T19)`)을 지우고, 그 거절을 기대하던 `TestClientErrors/stream` 을 새 동작에 맞게 바꾼다.
   - `statusWriter` 에 `Unwrap() http.ResponseWriter`(R3 3번). 스트림 핸들러는 `http.NewResponseController` 로 `Flush` · `SetWriteDeadline` 을 쓴다.
   - 작업은 항상 `Version` 2, 스트림이면 `Stream` true 로 넣는다.
   - 스트림 요청: `RegisterStream(id, 256)`. 첫 메시지까지는 지금처럼 `REQUEST_TIMEOUT` 마감 · 504.
