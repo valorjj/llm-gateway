@@ -1,5 +1,6 @@
 // k6 시나리오 (ADR-023 · 024, architecture §15.5). SCENARIO 환경변수 하나로 단계를 고른다.
 //   SMOKE(연습, 2 rps 1분) · L1 계단 · L2 급증 · L3 천장 위 · L4 장애 중 부하 · L5 오래 버티기 · STREAM(SSE 스트리밍)
+//   MIX(지표 기반 분배 비교, ADR-060 · 064: 짧은 · 긴 스트림을 70 : 30 으로 4 rps 300초)
 // 열린 모델(constant-arrival-rate)만 쓴다. 단계마다 시나리오 하나(startTime 으로 이어 붙임), 태그 stage.
 // 판정은 §15.5 PromQL 이 한다 — 여기에는 thresholds 를 두지 않는다. 끝 요약은 handleSummary 가 JSON 한 줄로 찍는다.
 import http from 'k6/http';
@@ -28,9 +29,11 @@ const PLANS = {
   // 약 0.7 ~ 2.8s(64 · 128 · 256 토큰 + 프롬프트 되풀이 4단어). 응답 시간이 비스트리밍과 같은 8s 안이라
   // VU 수식(rate × 8s × 1.5)을 그대로 쓴다. 도착률은 L1 의 중간 단계와 같은 6 · 12 로 비교한다.
   STREAM: [['s6', 6, 120], ['s12', 12, 120]],
+  // MIX: 도착률 4 rps 고정(워커 앞 큐가 밀리지 않게, ADR-064). 앞 MIX_WARMUP_S 초는 요약에서 뺀다.
+  MIX: [['mix', 4, 300]],
 };
 const plan = PLANS[SCENARIO];
-if (!plan) throw new Error(`unknown SCENARIO ${SCENARIO} (SMOKE, L1..L5, STREAM)`);
+if (!plan) throw new Error(`unknown SCENARIO ${SCENARIO} (SMOKE, L1..L5, STREAM, MIX)`);
 
 const scenarios = {};
 const stages = [];
@@ -40,7 +43,7 @@ for (const [name, rate, dur] of plan) {
   const maxVUs = Math.ceil(rate * HTTP_TIMEOUT_S * 1.2);
   scenarios[name] = {
     executor: 'constant-arrival-rate',
-    exec: SCENARIO === 'STREAM' ? 'stream' : 'chat',
+    exec: SCENARIO === 'STREAM' ? 'stream' : SCENARIO === 'MIX' ? 'mix' : 'chat',
     rate, timeUnit: '1s', duration: `${dur}s`, startTime: `${offset}s`,
     preAllocatedVUs: vus, maxVUs,
     tags: { stage: name },
@@ -85,6 +88,15 @@ const TOKENS = [64, 128, 256];
 const WORD = 'lorem ';
 // 프롬프트는 max_tokens 이상 단어 — 모의 서버는 사용자 메시지를 되풀이하고 완성 토큰 = min(단어 수, max_tokens)(§15.3)
 const PROMPTS = TOKENS.map((t) => WORD.repeat(t + 8).trim());
+
+// MIX: 요청 i 가 i % 10 < 3 이면 긴 요청(30%), 아니면 짧은 요청(70%) — 결정적. 프롬프트는 종류마다 고정.
+// 모의 서버의 완성 토큰 = min(프롬프트 단어 수, max_tokens)이라 프롬프트는 max_tokens 이상 단어로 만든다.
+const MIX_WARMUP_S = 30;
+const MIX_SHORT = { max: 32, prompt: WORD.repeat(40).trim() };
+const MIX_LONG = { max: 512, prompt: WORD.repeat(520).trim() };
+const mTTFT = { short: new Trend('llmgw_mix_ttft_short', true), long: new Trend('llmgw_mix_ttft_long', true) };
+const mCount = { short: new Counter('llmgw_mix_count_short'), long: new Counter('llmgw_mix_count_long') };
+const mFail = new Counter('llmgw_mix_fail');
 
 export function setup() {
   console.log(`LLMGW_START ${Date.now()} scenario=${SCENARIO} testid=${TESTID}`);
@@ -135,6 +147,33 @@ export function stream() {
   if (text.includes('data: [DONE]')) sOK.add(1); else sNoDone.add(1);
 }
 
+export function mix() {
+  const kind = exec.scenario.iterationInTest % 10 < 3 ? 'long' : 'short';
+  const spec = kind === 'long' ? MIX_LONG : MIX_SHORT;
+  const body = JSON.stringify({
+    model: MODEL,
+    stream: true,
+    max_tokens: spec.max,
+    messages: [{ role: 'user', content: spec.prompt }],
+  });
+  const res = http.post(`${TARGET}/v1/chat/completions`, body, {
+    headers: { 'Content-Type': 'application/json' },
+    timeout: `${HTTP_TIMEOUT_S}s`,
+    tags: { kind },
+  });
+  // 앞 30초는 판정에서 뺀다(워밍업): 응답 수 · 요약 지표에 넣지 않는다.
+  const warm = exec.instance.currentTestRunDuration < MIX_WARMUP_S * 1000;
+  if (res.status !== 200) {
+    if (!warm) mFail.add(1);
+    if (res.status === 429) c429.add(1); else if (res.status >= 500) c5xx.add(1); else cOther.add(1);
+    return;
+  }
+  c200.add(1);
+  if (warm) return;
+  mCount[kind].add(1);
+  mTTFT[kind].add(res.timings.waiting);
+}
+
 export function fault() {
   const res = http.put(`${MOCK_A}/admin/fault`, JSON.stringify({ fail_rate: Number(__ENV.FAIL_RATE) }), {
     headers: { 'Content-Type': 'application/json' },
@@ -170,6 +209,12 @@ export function handleSummary(data) {
       ttft_ms: { p50: v('llmgw_stream_ttft', 'med'), p95: v('llmgw_stream_ttft', 'p(95)'), max: v('llmgw_stream_ttft', 'max') },
       receiving_ms: { p50: v('llmgw_stream_receiving', 'med'), p95: v('llmgw_stream_receiving', 'p(95)') },
       data_lines: { p50: v('llmgw_stream_data_lines', 'med'), min: v('llmgw_stream_data_lines', 'min') },
+    } : undefined,
+    mix: SCENARIO === 'MIX' ? {
+      warmup_s: MIX_WARMUP_S,
+      fail: v('llmgw_mix_fail', 'count'),
+      short: { count: v('llmgw_mix_count_short', 'count'), ttft_ms: { p50: v('llmgw_mix_ttft_short', 'med'), p95: v('llmgw_mix_ttft_short', 'p(95)'), max: v('llmgw_mix_ttft_short', 'max') } },
+      long: { count: v('llmgw_mix_count_long', 'count'), ttft_ms: { p50: v('llmgw_mix_ttft_long', 'med'), p95: v('llmgw_mix_ttft_long', 'p(95)'), max: v('llmgw_mix_ttft_long', 'max') } },
     } : undefined,
     fault_call_failed: v('llmgw_fault_call_failed', 'count'),
   };

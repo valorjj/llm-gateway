@@ -1,0 +1,18 @@
+# load-score 와 ROUTING_MODE 한 줄만 다르다(slots = 지금 방식). 수집기는 그대로 떠 있어도 slots 모드는 지표를 무시한다.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources:
+  - ../load-score
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: worker
+                env:
+                  - {name: ROUTING_MODE, value: "slots"}

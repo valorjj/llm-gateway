@@ -1,0 +1,72 @@
+# 지표 기반 분배 비교 구성(ADR-060 · 061 · 064 · 065 · 067 · 068). 이 오버레이는 ROUTING_MODE=score.
+# load-score-slots 는 이것을 물려받아 ROUTING_MODE 한 줄만 slots 로 바꾼다 — 두 런의 조건은 그 밖에 같다.
+# - 모의 서버 3대를 같은 계층 1 에 둔다(슬롯 한도 각 16). 모의 지연은 load 의 값(§15.3)을 그대로 쓴다.
+# - mock-c 만 동시 처리 2 · KV 용량 1024 토큰(a · b 는 16 · 4096). 셋 다 대기열 16.
+#   게이트웨이에겐 슬롯이 비어 보이지만 mock-c 안에서는 요청이 밀린다 → 대기 수 지표가 신호.
+# - 워커 4개 고정(KEDA 없음) × WORKER_CONCURRENCY 4 = 동시 16 > mock-c 동시 2. 4 rps MIX 에서 가동률 ≈ 0.54.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: llm-gateway
+resources:
+  - ../load
+components:
+  - ../../components/collector
+configMapGenerator:
+  - name: worker-backends
+    behavior: replace
+    files:
+      - backends.json
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-a}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_MAX_CONCURRENCY, value: "16"}
+                  - {name: MOCK_QUEUE_MAX, value: "16"}
+                  - {name: MOCK_KV_CAPACITY_TOKENS, value: "4096"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-b}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_MAX_CONCURRENCY, value: "16"}
+                  - {name: MOCK_QUEUE_MAX, value: "16"}
+                  - {name: MOCK_KV_CAPACITY_TOKENS, value: "4096"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: mock-c}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: mock
+                env:
+                  - {name: MOCK_MAX_CONCURRENCY, value: "2"}
+                  - {name: MOCK_QUEUE_MAX, value: "16"}
+                  - {name: MOCK_KV_CAPACITY_TOKENS, value: "1024"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        replicas: 4
+        template:
+          spec:
+            containers:
+              - name: worker
+                env:
+                  - {name: ROUTING_MODE, value: "score"}

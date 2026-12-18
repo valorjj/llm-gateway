@@ -7,6 +7,10 @@ namespace: llm-gateway
 # 모의 서버 구성(지연 등)은 local 을 그대로 물려받고, 백엔드 목록과 워커 Secret 만 바꾼다.
 resources:
   - ../local
+# 수집기(ADR-065): 진짜 vLLM 지표를 5초마다 읽어 Redis 에 쓴다(metrics_interval, ADR-058). 계층은 그대로라
+# 점수가 진짜 vLLM 을 고르는 일은 없고, 읽힘만 확인한다(ADR-066). 워커는 score 모드(ADR-067).
+components:
+  - ../../components/collector
 configMapGenerator:
   - name: worker-backends
     behavior: replace
@@ -24,6 +28,24 @@ patches:
           spec:
             containers:
               - name: worker
+                env:
+                  - name: VLLM_URL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_URL}
+                  - name: VLLM_MODEL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_MODEL}
+                  - {name: ROUTING_MODE, value: "score"}
+  # 수집기도 같은 Secret 을 받는다. BACKENDS 의 url_env · model_env 를 파서가 요구해서 모델 값도 넣지만 쓰지는 않는다.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: collector}
+      spec:
+        template:
+          spec:
+            containers:
+              - name: collector
                 env:
                   - name: VLLM_URL
                     valueFrom:

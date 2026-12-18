@@ -1,0 +1,45 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: collector
+  labels: {app: collector}
+spec:
+  replicas: 1
+  # 롤링 중 둘이 같이 쓰는 것은 무해하지만, 하나만 있다고 설명하기 쉽게 Recreate.
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: collector}
+  template:
+    metadata:
+      labels: {app: collector}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: collector
+          image: llm-gateway:dev
+          imagePullPolicy: IfNotPresent
+          command: ["/collector"]
+          env:
+            - {name: REDIS_ADDR, value: "redis:6379"}
+            - {name: LISTEN_ADDR, value: ":8001"}
+            - name: BACKENDS
+              valueFrom:
+                configMapKeyRef: {name: worker-backends, key: backends.json}
+          ports:
+            - {name: metrics, containerPort: 8001}
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: ["ALL"]}

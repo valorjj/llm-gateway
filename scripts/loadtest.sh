@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # 부하 런 하나를 명령 하나로 (ADR-023 · 024, architecture §15.5). OrbStack 내장 k8s 전용.
 # 사용: scripts/loadtest.sh <구성> <시나리오>
-#   구성:     load | load-fixed12 | load-hpa | load-keda
-#   시나리오: SMOKE(연습, 2 rps 1분) | L1 | L2 | L3 | L4 | L5 | STREAM(SSE, 6 → 12 rps 4분)
+#   구성:     load | load-fixed12 | load-hpa | load-keda | load-score | load-score-slots (분배 비교, 수집기 포함 · 워커 4 고정)
+#   시나리오: SMOKE(연습, 2 rps 1분) | L1 | L2 | L3 | L4 | L5 | STREAM(SSE, 6 → 12 rps 4분) | MIX(SSE 짧은 · 긴 70 : 30, 4 rps 5분)
 # 순서: 앱 네임스페이스 삭제 → 구성 배포 → Ready · 소비자 그룹 · 확장 지표 확인 → 30s 안정 → k6 Job → 결과 저장 → 판정 쿼리.
 # 결과: loadtest/results/<run_id>/{k6.log,summary.json,meta.json,workers.json,verdict.json} (git 제외)
 # 선행: scripts/monitoring.sh up (관측), load-hpa · load-keda 는 scripts/addons.sh up (애드온).
@@ -15,8 +15,8 @@ k() { kubectl --context "$CTX" "$@"; }
 die() { echo "오류: $*" >&2; exit 1; }
 
 CONFIG=${1:-}; SCEN=${2:-}
-case "$CONFIG" in load | load-fixed12 | load-hpa | load-keda) ;; *) echo "usage: $0 <load|load-fixed12|load-hpa|load-keda> <SMOKE|L1|L2|L3|L4|L5|STREAM>" >&2; exit 2 ;; esac
-case "$SCEN" in SMOKE | L1 | L2 | L3 | L4 | L5 | STREAM) ;; *) echo "usage: $0 <구성> <SMOKE|L1|L2|L3|L4|L5|STREAM>" >&2; exit 2 ;; esac
+case "$CONFIG" in load | load-fixed12 | load-hpa | load-keda | load-score | load-score-slots) ;; *) echo "usage: $0 <load|load-fixed12|load-hpa|load-keda|load-score|load-score-slots> <SMOKE|L1|L2|L3|L4|L5|STREAM|MIX>" >&2; exit 2 ;; esac
+case "$SCEN" in SMOKE | L1 | L2 | L3 | L4 | L5 | STREAM | MIX) ;; *) echo "usage: $0 <구성> <SMOKE|L1|L2|L3|L4|L5|STREAM|MIX>" >&2; exit 2 ;; esac
 
 # --- 선행 조건 (없으면 안내하고 멈춘다) ---
 k -n "$MON" get deploy/prometheus >/dev/null 2>&1 || die "관측 스택이 없다. 먼저: scripts/monitoring.sh up"
@@ -78,7 +78,7 @@ for i in $(seq 1 60); do
 done
 [ -n "$POD" ] || die "k6 파드가 생기지 않았다"
 # 시나리오 길이 + 여유. Job 이 끝나는 것(Complete 또는 Failed)을 기다린다.
-case "$SCEN" in SMOKE) DUR=60 ;; L1) DUR=900 ;; L2) DUR=780 ;; L3) DUR=180 ;; L4) DUR=360 ;; L5) DUR=1200 ;; STREAM) DUR=240 ;; esac
+case "$SCEN" in SMOKE) DUR=60 ;; L1) DUR=900 ;; L2) DUR=780 ;; L3) DUR=180 ;; L4) DUR=360 ;; L5) DUR=1200 ;; STREAM) DUR=240 ;; MIX) DUR=300 ;; esac
 deadline=$(( $(date +%s) + DUR + 240 ))
 while :; do
   st=$(k -n "$NS" get job k6 -o jsonpath='{.status.succeeded}/{.status.failed}')

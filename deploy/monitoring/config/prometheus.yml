@@ -4,7 +4,7 @@ global:
   evaluation_interval: 5s
 
 scrape_configs:
-  # ① 게이트웨이 · 워커 · 모의 서버 파드의 /metrics (포트는 컨테이너 포트 이름으로 고름: http | metrics)
+  # ① 게이트웨이 · 워커 · 모의 서버 · 수집기(있는 구성만) 파드의 /metrics (포트는 컨테이너 포트 이름으로 고름: http | metrics)
   - job_name: llm-gateway
     kubernetes_sd_configs:
       - role: pod
@@ -13,7 +13,7 @@ scrape_configs:
     metrics_path: /metrics
     relabel_configs:
       - source_labels: [__meta_kubernetes_pod_label_app]
-        regex: gateway|worker|mock-a|mock-b|mock-c
+        regex: gateway|worker|mock-a|mock-b|mock-c|collector
         action: keep
       - source_labels: [__meta_kubernetes_pod_container_port_name]
         regex: http|metrics

@@ -1,0 +1,6 @@
+# 지표 수집기(ADR-055 · 065). 필요한 구성(load-score · vllm)에만 붙인다. base 에는 넣지 않는다.
+# BACKENDS 는 워커와 같은 ConfigMap(worker-backends)을 쓴다. 리소스의 namespace 는 붙이는 쪽 오버레이가 지정한다.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - collector.yaml
