@@ -178,6 +178,7 @@ func (c *cluster) startWorker(name string, shutdownTimeout time.Duration) *worke
 		BreakerFailures: c.o.breakerFails, BreakerOpen: c.o.breakerOpen, BreakerWindow: 10 * time.Second,
 		HeartbeatInterval: 100 * time.Millisecond, ClaimMinIdle: 400 * time.Millisecond, MaxDeliveries: 5,
 		ReplyTTL: time.Minute, ConsumerGCInterval: time.Minute, ConsumerGCIdle: time.Hour, ShutdownTimeout: shutdownTimeout, Registerer: reg, Logger: quiet,
+		StreamIdleTimeout: time.Second, StreamMaxDuration: 3 * time.Second, SlotLease: time.Second, CancelPollInterval: 100 * time.Millisecond,
 	})
 	if err != nil {
 		c.t.Fatal(err)
@@ -285,8 +286,8 @@ func countBackends(rs []result) map[string]int {
 
 func TestTierFirst(t *testing.T) {
 	c := newCluster(t, defaults())
-	c.startWorker("w1", 2*time.Second)
-	c.startWorker("w2", 2*time.Second)
+	c.startWorker("w1", 10*time.Second)
+	c.startWorker("w2", 10*time.Second)
 	for i := 0; i < 20; i++ { // one at a time: low load must always land on tier 1
 		r := c.chat(fmt.Sprintf("hello %d", i))
 		if r.code != 200 || r.backend != "mock-a" {
@@ -305,8 +306,8 @@ func TestOverflowSpreads(t *testing.T) {
 	o := defaults()
 	o.latencyMS = 200 // keep requests overlapping so tier 1 (limit 2) saturates
 	c := newCluster(t, o)
-	c.startWorker("w1", 2*time.Second)
-	c.startWorker("w2", 2*time.Second)
+	c.startWorker("w1", 10*time.Second)
+	c.startWorker("w2", 10*time.Second)
 	rs := c.chatAll(16, "burst")
 	for i, r := range rs {
 		if r.code != 200 {
@@ -325,8 +326,8 @@ func TestOverflowSpreads(t *testing.T) {
 
 func TestFaultFallbackAndRecovery(t *testing.T) {
 	c := newCluster(t, defaults())
-	w1 := c.startWorker("w1", 2*time.Second)
-	w2 := c.startWorker("w2", 2*time.Second)
+	w1 := c.startWorker("w1", 10*time.Second)
+	w2 := c.startWorker("w2", 10*time.Second)
 	a := c.mocks[0]
 
 	// Scenario 3: mock-a fails every call.
@@ -403,7 +404,7 @@ func TestDeadWorkerReclaimed(t *testing.T) {
 	c := newCluster(t, o)
 	t.Cleanup(o.gate.open)
 	x := c.startWorker("wx", 0) // ShutdownTimeout 0: cancelling it imitates a crash
-	y := c.startWorker("wy", 2*time.Second)
+	y := c.startWorker("wy", 0) // either one may be the one killed: both must die like a crash
 
 	res := make(chan result, 1)
 	go func() { res <- c.chat("hold me") }()
