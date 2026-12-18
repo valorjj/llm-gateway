@@ -386,4 +386,25 @@ R2 설계 리뷰(끝남, ADR-028)
 - **범위 밖:** Image Updater, 알림, SSO.
 
 ### D1 소개 README
-- T15 뒤에 명세를 쓴다(구성도 · §13 숫자 · 설계 판단 몇 개 · 실행 방법 · Argo CD 화면 캡처).
+- **목표:** 저장소를 처음 본 사람(채용 담당 · 면접관)이 README 한 장으로 "무엇을 · 왜 · 어떻게 만들었고 · 무엇을 쟀는지" 를 3분 안에 알고, 직접 띄워 볼 수 있다.
+- **고칠 것:** `README.md`(지금의 "작성 중" 안내와 TODO 주석을 없애고 새로 쓴다). 숫자 · 설명이 architecture 와 다르면 README 가 아니라 **보고에 적는다**(architecture 가 기준).
+- **만들 것:** 없음. 캡처 그림은 사용자가 `docs/images/argocd.png` 로 넣는다(ADR-034). README 는 이 경로를 미리 가리킨다.
+- **건드리지 말 것:** `docs/**`(읽기만), 코드 · 매니페스트 · 스크립트 · `.github/**`.
+- **README 구성(한국어, 250줄 이내, 이 순서):**
+  1. 제목 · 한 줄 소개 · 배지 없이 CI 상태 링크 하나(`actions` 페이지).
+  2. **핵심 결과 세 줄:** KEDA 처리량 = 고정 2 의 3.2배 · CPU HPA 의 5.8배, CPU HPA 확장 0회(워커 CPU 최대 0.004 코어), KEDA 가 고정 12 처리량의 96% 를 pod-seconds 48% 로.
+  3. **구성도:** mermaid flowchart 하나. 클라이언트 → gateway → Redis Stream → worker(KEDA) → 전역 슬롯 · 회로 차단 → 백엔드(모의 3 + 진짜 vLLM 1), 그리고 CI → GHCR → gitops 커밋 → Argo CD. architecture §1 · §2 · §16 을 줄인 것.
+  4. **부하 결과(ADR-034):** §13 표를 그대로(숫자 바꾸지 않음) + `xychart-beta` 막대 그래프 두 개 — L1 처리량(고정 2 · CPU HPA · KEDA), L2 처리량과 pod-seconds(KEDA · 고정 12). 무효 런(L2 고정 2 · CPU HPA)은 그래프에 넣지 않고 한 줄로 이유를 적는다.
+  5. **설계 판단 5개:** 각 2~3줄 + ADR 링크. 큐 기반 확장(§13, ADR-016 · 029), 전역 슬롯(ADR-008), 우선순위 폴백 + Redis 공유 회로 차단(ADR-009), CI 가 태그를 커밋하는 GitOps(ADR-032), 측정을 멈춘 판단(ADR-030).
+  6. **실행 방법:** 준비물(OrbStack 내장 k8s, Docker, Go 1.27) → `scripts/deploy-local.sh local` → `curl` 한 번(모델 `llmgw-default`, 포트 18000) → GitOps 로 띄우기(`scripts/argocd.sh up` / `ui` / `down`, 둘을 같이 쓰지 않는다는 주의) → 부하(`scripts/loadtest.sh` 사용법은 architecture §15.5 링크) → 테스트(`go test -race ./...`, Redis 필요하면 `scripts/test-redis.sh`).
+  7. **Argo CD 화면:** `![Argo CD](docs/images/argocd.png)` 와 한 줄 설명.
+  8. **한계:** §14 의 주요 3개(급증 첫 60초 429 21%, 단일 노드, 진짜 vLLM 은 연결 확인만) + 링크.
+  9. **문서 링크:** plan · architecture · decisions · progress · sessions.
+- **지킬 것:** 공개 저장소 규칙(기기 이름 · IP · 이메일 · 키 · vLLM 주소 · 서빙 이름 없음). 모델 서버는 「모델 서버 PC」, 개발 머신은 「Mac 한 대」. 첫 프로젝트 포트(8080 · 9108 · 9109 · 9090 · 3000)를 안내에 쓰지 않는다.
+- **검증:**
+  1. README 의 상대 링크가 모두 존재하는 파일을 가리킨다(`docs/images/argocd.png` 하나만 예외로 보고) — 링크를 뽑아 `test -e` 로 확인한 출력.
+  2. README 의 숫자가 architecture §13 · §16 과 같다 — 숫자마다 대조한 목록.
+  3. "실행 방법" 명령을 적힌 그대로 돌린다: `deploy-local.sh local` → `curl` 200 → 앱 내리기, `argocd.sh up` → `Synced/Healthy` → `argocd.sh down`. 끝나면 앱 · Argo CD 모두 내려 둔다.
+  4. 공개 규칙 검사: `grep -nE '192\.168|10\.[0-9]+\.|@|8080|9090|3000|9108|9109' README.md` 결과가 없거나 이유가 있는 줄뿐.
+  5. mermaid 는 푸시 뒤 메인이 GitHub 화면에서 그려지는지 본다(`TODO(verify)`). 서브는 문법만 눈으로 점검.
+- **범위 밖:** 영어 README, 배지 모음, 그림 파일 만들기, architecture · ADR 고치기.
