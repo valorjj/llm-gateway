@@ -4,8 +4,10 @@
 package e2e
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -76,6 +78,7 @@ func (g *gate) wait(ctx context.Context, d time.Duration) error {
 type mockNode struct {
 	name  string
 	srv   *httptest.Server
+	reg   *prometheus.Registry
 	calls atomic.Int64 // chat requests that reached the mock
 }
 
@@ -88,6 +91,7 @@ type workerNode struct {
 
 type opts struct {
 	latencyMS    int
+	perTokenMS   int   // mock delay between stream content chunks
 	gate         *gate // nil: no holding
 	maxQueue     int64
 	reqTimeout   time.Duration
@@ -131,11 +135,11 @@ func newCluster(t *testing.T, o opts) *cluster {
 			mopts = append(mopts, mockllm.WithWait(o.gate.wait))
 		}
 		reg := prometheus.NewRegistry()
-		m, err := mockllm.New(mockllm.Config{Model: mockModel, LatencyMS: o.latencyMS, MaxConcurrency: 100, Seed: int64(i + 1)}, reg, mopts...)
+		m, err := mockllm.New(mockllm.Config{Model: mockModel, LatencyMS: o.latencyMS, PerTokenMS: o.perTokenMS, MaxConcurrency: 100, Seed: int64(i + 1)}, reg, mopts...)
 		if err != nil {
 			t.Fatal(err)
 		}
-		n := &mockNode{name: name}
+		n := &mockNode{name: name, reg: reg}
 		h := m.Handler()
 		n.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodPost {
@@ -157,7 +161,8 @@ func newCluster(t *testing.T, o opts) *cluster {
 	c.gwReg = prometheus.NewRegistry()
 	disp := reply.NewDispatcher(rdb, prefix, "gw-e2e", c.gwReg)
 	g := gateway.New(gateway.Config{PodName: "gw-e2e", ModelName: publicModel, MaxQueue: o.maxQueue,
-		RequestTimeout: o.reqTimeout, MaxBodyBytes: 1 << 20}, queue.New(rdb, prefix), disp, c.gwReg, quiet)
+		RequestTimeout: o.reqTimeout, MaxBodyBytes: 1 << 20,
+		StreamIdleTimeout: time.Second, StreamMaxDuration: 3 * time.Second, Redis: rdb, KeyPrefix: prefix}, queue.New(rdb, prefix), disp, c.gwReg, quiet)
 	dctx, dcancel := context.WithCancel(context.Background())
 	ddone := make(chan struct{})
 	go func() { _ = disp.Run(dctx); close(ddone) }()
@@ -224,7 +229,12 @@ func (c *cluster) chatAll(n int, prefix string) []result {
 
 func (c *cluster) setFault(m *mockNode, failRate float64) {
 	c.t.Helper()
-	req, _ := http.NewRequest(http.MethodPut, m.srv.URL+"/admin/fault", strings.NewReader(fmt.Sprintf(`{"fail_rate":%g}`, failRate)))
+	c.putFault(m, fmt.Sprintf(`{"fail_rate":%g}`, failRate))
+}
+
+func (c *cluster) putFault(m *mockNode, body string) {
+	c.t.Helper()
+	req, _ := http.NewRequest(http.MethodPut, m.srv.URL+"/admin/fault", strings.NewReader(body))
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		c.t.Fatal(err)
@@ -446,4 +456,278 @@ func TestDeadWorkerReclaimed(t *testing.T) {
 	if n := metric(t, "llmgw_worker_reclaimed_total", nil, alive.reg); n != 1 {
 		t.Fatalf("reclaimed_total on the surviving worker = %v, want 1", n)
 	}
+}
+
+// ---- streaming (plan.md T20) ----
+
+// words returns "w0 w1 ... w{n-1}": the mock repeats the user message, so a
+// unique-word prompt makes duplicated or reordered chunks visible.
+func words(n int) string {
+	w := make([]string, n)
+	for i := range w {
+		w[i] = fmt.Sprintf("w%d", i)
+	}
+	return strings.Join(w, " ")
+}
+
+type streamResp struct {
+	resp  *http.Response
+	lines *bufio.Scanner
+}
+
+// openStream posts a stream request and returns once the headers arrive.
+func (c *cluster) openStream(content string) *streamResp {
+	c.t.Helper()
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":%q}]}`, publicModel, content)
+	resp, err := c.hc.Post(c.gwURL+"/v1/chat/completions", "application/json", strings.NewReader(body))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.t.Cleanup(func() { _ = resp.Body.Close() })
+	return &streamResp{resp: resp, lines: bufio.NewScanner(resp.Body)}
+}
+
+// nextData returns the payload of the next "data:" line; ok is false at EOF.
+func (s *streamResp) nextData() (string, bool) {
+	for s.lines.Scan() {
+		if d, ok := strings.CutPrefix(s.lines.Text(), "data: "); ok {
+			return d, true
+		}
+	}
+	return "", false
+}
+
+type chunkJSON struct {
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
+	} `json:"choices"`
+}
+
+func contentOf(d string) string {
+	var ch chunkJSON
+	if json.Unmarshal([]byte(d), &ch) == nil && len(ch.Choices) > 0 {
+		return ch.Choices[0].Delta.Content
+	}
+	return ""
+}
+
+// replyTokens are the stream tokens of the mock's reply to prompt: the mock
+// answers "Mock reply <id> to: <prompt>" word by word (the id is random, so
+// callers skip index 2).
+func replyTokens(prompt string) []string {
+	return append([]string{"Mock", "reply", "?", "to:"}, strings.Fields(prompt)...)
+}
+
+// readAll consumes the stream: content pieces, whether [DONE] came, and the
+// error line (if any).
+func (s *streamResp) readAll() (content []string, done bool, errLine string) {
+	for {
+		d, ok := s.nextData()
+		if !ok {
+			return
+		}
+		if d == "[DONE]" {
+			done = true
+			continue
+		}
+		if strings.Contains(d, `"error"`) {
+			errLine = d
+			continue
+		}
+		if c := contentOf(d); c != "" {
+			content = append(content, c)
+		}
+	}
+}
+
+func gauge(t *testing.T, name string, reg *prometheus.Registry) float64 {
+	t.Helper()
+	mfs, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sum float64
+	for _, mf := range mfs {
+		if mf.GetName() == name {
+			for _, m := range mf.GetMetric() {
+				sum += m.GetGauge().GetValue()
+			}
+		}
+	}
+	return sum
+}
+
+// settled reports that no mock call is in flight, no slot is held and the job
+// stream is empty (acked and deleted).
+func (c *cluster) settled() bool {
+	ctx := context.Background()
+	for _, m := range c.mocks {
+		if gauge(c.t, "llmgw_mock_inflight", m.reg) != 0 {
+			return false
+		}
+	}
+	for _, b := range c.backends {
+		if n, err := c.rdb.ZCard(ctx, c.prefix+"slots:"+b.Name).Result(); err != nil || n != 0 {
+			return false
+		}
+	}
+	n, err := c.rdb.XLen(ctx, c.prefix+"jobs").Result()
+	return err == nil && n == 0
+}
+
+func TestStreamMatchesNonStream(t *testing.T) {
+	o := defaults()
+	o.perTokenMS = 5
+	c := newCluster(t, o)
+	c.startWorker("w1", 10*time.Second)
+	prompt := words(12)
+
+	s := c.openStream(prompt)
+	if s.resp.StatusCode != 200 || !strings.HasPrefix(s.resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status=%d content-type=%q", s.resp.StatusCode, s.resp.Header.Get("Content-Type"))
+	}
+	if s.resp.Header.Get("X-LLMGW-Backend") != "mock-a" || s.resp.Header.Get("X-LLMGW-Attempts") != "1" {
+		t.Fatalf("headers: backend=%q attempts=%q", s.resp.Header.Get("X-LLMGW-Backend"), s.resp.Header.Get("X-LLMGW-Attempts"))
+	}
+	content, done, errLine := s.readAll()
+	if !done || errLine != "" {
+		t.Fatalf("done=%v errLine=%q", done, errLine)
+	}
+	if len(content) != len(replyTokens(prompt)) {
+		t.Fatalf("got %d content chunks, want %d: %q", len(content), len(replyTokens(prompt)), content)
+	}
+
+	plain := c.chat(prompt)
+	var full struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(plain.body), &full); err != nil || len(full.Choices) == 0 {
+		t.Fatalf("non-stream body: %v %s", err, plain.body)
+	}
+	// The reply id differs per request; everything after "to:" must match.
+	tail := func(x string) string { return x[strings.Index(x, "to:"):] }
+	if got, want := tail(strings.Join(content, "")), tail(full.Choices[0].Message.Content); got != want {
+		t.Fatalf("stream content %q != non-stream content %q", got, want)
+	}
+	redistest.Eventually(t, c.settled, 3*time.Second)
+}
+
+func TestStreamFallbackBeforeFirstChunk(t *testing.T) {
+	c := newCluster(t, defaults())
+	c.startWorker("w1", 10*time.Second)
+	c.setFault(c.mocks[0], 1)
+
+	s := c.openStream(words(6))
+	if s.resp.StatusCode != 200 || s.resp.Header.Get("X-LLMGW-Attempts") != "2" || s.resp.Header.Get("X-LLMGW-Backend") == "mock-a" {
+		t.Fatalf("status=%d attempts=%q backend=%q", s.resp.StatusCode, s.resp.Header.Get("X-LLMGW-Attempts"), s.resp.Header.Get("X-LLMGW-Backend"))
+	}
+	content, done, errLine := s.readAll()
+	if !done || errLine != "" || len(content) != len(replyTokens(words(6))) {
+		t.Fatalf("done=%v errLine=%q content=%q", done, errLine, content)
+	}
+}
+
+func TestStreamBreakAfterFirstChunk(t *testing.T) {
+	c := newCluster(t, defaults())
+	w := c.startWorker("w1", 10*time.Second)
+	c.putFault(c.mocks[0], `{"stream_break_after":2}`)
+
+	s := c.openStream(words(10))
+	if s.resp.StatusCode != 200 {
+		t.Fatalf("status=%d", s.resp.StatusCode)
+	}
+	_, done, errLine := s.readAll()
+	if done || errLine == "" {
+		t.Fatalf("want an error line and no [DONE]: done=%v errLine=%q", done, errLine)
+	}
+	// No fallback once the first chunk is out: tier 2 never sees the request.
+	if n := c.mocks[1].calls.Load() + c.mocks[2].calls.Load(); n != 0 {
+		t.Fatalf("tier 2 got %d calls after a mid-stream break", n)
+	}
+	if n := metric(t, "llmgw_gateway_streams_total", map[string]string{"result": "upstream_error"}, c.gwReg); n != 1 {
+		t.Fatalf("streams_total{upstream_error}=%v, want 1", n)
+	}
+	redistest.Eventually(t, c.settled, 3*time.Second)
+	_ = w
+}
+
+func TestStreamClientCancel(t *testing.T) {
+	o := defaults()
+	o.perTokenMS = 100
+	c := newCluster(t, o)
+	c.startWorker("w1", 10*time.Second)
+
+	s := c.openStream(words(40)) // ~4s of tokens at 100ms
+	if _, ok := s.nextData(); !ok {
+		t.Fatal("no first chunk")
+	}
+	start := time.Now()
+	_ = s.resp.Body.Close() // the client walks away mid-stream
+	redistest.Eventually(t, c.settled, 2*time.Second)
+	t.Logf("settled %v after disconnect", time.Since(start))
+	if n := metric(t, "llmgw_gateway_cancels_sent_total", nil, c.gwReg); n < 1 {
+		t.Fatalf("cancels_sent_total=%v, want >=1", n)
+	}
+}
+
+func TestStreamDeadWorker(t *testing.T) {
+	o := defaults()
+	o.perTokenMS = 100
+	c := newCluster(t, o)
+	x := c.startWorker("wx", 0) // ShutdownTimeout 0: cancelling imitates a crash
+	y := c.startWorker("wy", 0)
+
+	prompt := words(40)
+	s := c.openStream(prompt)
+	var all []string
+	for len(all) < 6 { // some chunks are out before the worker dies
+		d, ok := s.nextData()
+		if !ok {
+			t.Fatal("stream ended before the worker was killed")
+		}
+		if c := contentOf(d); c != "" {
+			all = append(all, c)
+		}
+	}
+	ctx := context.Background()
+	var holder string
+	redistest.Eventually(t, func() bool {
+		ps, err := c.rdb.XPendingExt(ctx, &redis.XPendingExtArgs{Stream: c.prefix + "jobs", Group: "workers", Start: "-", End: "+", Count: 10}).Result()
+		if err != nil || len(ps) != 1 {
+			return false
+		}
+		holder = ps[0].Consumer
+		return true
+	}, 3*time.Second)
+	dead, alive := x, y
+	if strings.HasPrefix(holder, "wy-") {
+		dead, alive = y, x
+	}
+	dead.cancel()
+	<-dead.done
+
+	content, done, errLine := s.readAll()
+	if done || errLine == "" {
+		t.Fatalf("want an error line and no [DONE]: done=%v errLine=%q", done, errLine)
+	}
+	all = append(all, content...)
+	want := replyTokens(prompt)
+	if len(all) >= len(want) {
+		t.Fatalf("stream completed (%d chunks): the worker death was not seen", len(all))
+	}
+	for i, got := range all { // a duplicated or replayed chunk breaks the prefix
+		if i != 2 && strings.TrimSpace(got) != want[i] {
+			t.Fatalf("chunk %d = %q, want %q (all=%q)", i, got, want[i], all)
+		}
+	}
+	redistest.Eventually(t, func() bool {
+		return metric(t, "llmgw_worker_jobs_total", map[string]string{"outcome": "stream_broken"}, alive.reg) >= 1
+	}, 3*time.Second)
+	redistest.Eventually(t, c.settled, 3*time.Second)
 }

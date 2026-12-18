@@ -1,5 +1,5 @@
 // k6 시나리오 (ADR-023 · 024, architecture §15.5). SCENARIO 환경변수 하나로 단계를 고른다.
-//   SMOKE(연습, 2 rps 1분) · L1 계단 · L2 급증 · L3 천장 위 · L4 장애 중 부하 · L5 오래 버티기
+//   SMOKE(연습, 2 rps 1분) · L1 계단 · L2 급증 · L3 천장 위 · L4 장애 중 부하 · L5 오래 버티기 · STREAM(SSE 스트리밍)
 // 열린 모델(constant-arrival-rate)만 쓴다. 단계마다 시나리오 하나(startTime 으로 이어 붙임), 태그 stage.
 // 판정은 §15.5 PromQL 이 한다 — 여기에는 thresholds 를 두지 않는다. 끝 요약은 handleSummary 가 JSON 한 줄로 찍는다.
 import http from 'k6/http';
@@ -24,9 +24,13 @@ const PLANS = {
   L3: [['over40', 40, 180]],
   L4: [['fault12', 12, 360]],
   L5: [['hold15', 15, 1200]],
+  // 스트림: 부하 구성의 모의 서버는 첫 조각까지 200ms(+지터) 뒤 토큰마다 10ms 라 스트림 하나가
+  // 약 0.7 ~ 2.8s(64 · 128 · 256 토큰 + 프롬프트 되풀이 4단어). 응답 시간이 비스트리밍과 같은 8s 안이라
+  // VU 수식(rate × 8s × 1.5)을 그대로 쓴다. 도착률은 L1 의 중간 단계와 같은 6 · 12 로 비교한다.
+  STREAM: [['s6', 6, 120], ['s12', 12, 120]],
 };
 const plan = PLANS[SCENARIO];
-if (!plan) throw new Error(`unknown SCENARIO ${SCENARIO} (SMOKE, L1..L5)`);
+if (!plan) throw new Error(`unknown SCENARIO ${SCENARIO} (SMOKE, L1..L5, STREAM)`);
 
 const scenarios = {};
 const stages = [];
@@ -36,7 +40,7 @@ for (const [name, rate, dur] of plan) {
   const maxVUs = Math.ceil(rate * HTTP_TIMEOUT_S * 1.2);
   scenarios[name] = {
     executor: 'constant-arrival-rate',
-    exec: 'chat',
+    exec: SCENARIO === 'STREAM' ? 'stream' : 'chat',
     rate, timeUnit: '1s', duration: `${dur}s`, startTime: `${offset}s`,
     preAllocatedVUs: vus, maxVUs,
     tags: { stage: name },
@@ -69,6 +73,13 @@ const c5xx = new Counter('llmgw_resp_5xx');
 const cOther = new Counter('llmgw_resp_other'); // 그 밖의 4xx · 연결 오류(status 0)
 const lat200 = new Trend('llmgw_latency_200', true);
 const faultFail = new Counter('llmgw_fault_call_failed');
+// 스트림 판정(ADR-051): TTFT 는 http_req_waiting(요청을 다 보낸 뒤 첫 바이트까지), 전송 구간은 http_req_receiving.
+const sOK = new Counter('llmgw_stream_ok');           // 200 이고 [DONE] 으로 끝남
+const sNoDone = new Counter('llmgw_stream_no_done');  // 200 인데 [DONE] 없음(오류 줄로 닫힘 · 끊김)
+const sFail = new Counter('llmgw_stream_fail');       // 200 이 아님
+const sLines = new Trend('llmgw_stream_data_lines');
+const sTTFT = new Trend('llmgw_stream_ttft', true);
+const sRecv = new Trend('llmgw_stream_receiving', true);
 
 const TOKENS = [64, 128, 256];
 const WORD = 'lorem ';
@@ -94,6 +105,34 @@ export function chat() {
   else if (res.status === 429) c429.add(1);
   else if (res.status >= 500) c5xx.add(1);
   else cOther.add(1);
+}
+
+export function stream() {
+  const i = exec.scenario.iterationInTest % TOKENS.length;
+  const body = JSON.stringify({
+    model: MODEL,
+    stream: true,
+    max_tokens: TOKENS[i],
+    messages: [{ role: 'user', content: PROMPTS[i] }],
+  });
+  // k6 는 본문을 끝까지 받은 뒤 돌려준다. waiting = TTFT, receiving = 첫 바이트 이후 전송 시간.
+  const res = http.post(`${TARGET}/v1/chat/completions`, body, {
+    headers: { 'Content-Type': 'application/json' },
+    timeout: `${HTTP_TIMEOUT_S}s`,
+  });
+  if (res.status !== 200) {
+    sFail.add(1);
+    if (res.status === 429) c429.add(1); else if (res.status >= 500) c5xx.add(1); else cOther.add(1);
+    return;
+  }
+  c200.add(1);
+  const text = typeof res.body === 'string' ? res.body : '';
+  let lines = 0;
+  for (const l of text.split('\n')) if (l.startsWith('data: ')) lines++;
+  sLines.add(lines);
+  sTTFT.add(res.timings.waiting);
+  sRecv.add(res.timings.receiving);
+  if (text.includes('data: [DONE]')) sOK.add(1); else sNoDone.add(1);
 }
 
 export function fault() {
@@ -124,6 +163,14 @@ export function handleSummary(data) {
     dropped_iterations: v('dropped_iterations', 'count'),
     latency_200_ms: { p50: v('llmgw_latency_200', 'med'), p95: v('llmgw_latency_200', 'p(95)'), p99: v('llmgw_latency_200', 'p(99)'), max: v('llmgw_latency_200', 'max') },
     latency_all_ms: { p50: v('http_req_duration', 'med'), p95: v('http_req_duration', 'p(95)'), p99: v('http_req_duration', 'p(99)'), max: v('http_req_duration', 'max') },
+    stream: SCENARIO === 'STREAM' ? {
+      ok: v('llmgw_stream_ok', 'count'),
+      no_done: v('llmgw_stream_no_done', 'count'),
+      fail: v('llmgw_stream_fail', 'count'),
+      ttft_ms: { p50: v('llmgw_stream_ttft', 'med'), p95: v('llmgw_stream_ttft', 'p(95)'), max: v('llmgw_stream_ttft', 'max') },
+      receiving_ms: { p50: v('llmgw_stream_receiving', 'med'), p95: v('llmgw_stream_receiving', 'p(95)') },
+      data_lines: { p50: v('llmgw_stream_data_lines', 'med'), min: v('llmgw_stream_data_lines', 'min') },
+    } : undefined,
     fault_call_failed: v('llmgw_fault_call_failed', 'count'),
   };
   return { stdout: `LLMGW_SUMMARY ${JSON.stringify(out)}\n` };

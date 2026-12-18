@@ -1,6 +1,6 @@
 # 아키텍처 (1단계)
 
-> 1단계 범위: 게이트웨이 + 워커 + 모의 백엔드를 OrbStack 내장 k8s 에 배포한다. 오토스케일(KEDA)은 2단계, 진짜 vLLM 연결·자동 배포(Argo CD)는 3단계라 여기서는 **자리만** 표시한다. 근거는 괄호 안 ADR 번호. R1 설계 리뷰(2026-12-16)를 반영했다.
+> 1단계 범위: 게이트웨이 + 워커 + 모의 백엔드를 OrbStack 내장 k8s 에 배포한다. 오토스케일(KEDA)은 2단계, 진짜 vLLM 연결·자동 배포(Argo CD)는 3단계라 여기서는 **자리만** 표시한다. 근거는 괄호 안 ADR 번호. R1 설계 리뷰(2026-12-16)를 반영했다. 여유 주간에 SSE 스트리밍(ADR-035 ~ 052, T16 ~ T20)을 더했고, 해당 절에 반영했다(§2.0 · §3.6 · §4.1).
 
 ## 1. 구성요소
 
@@ -23,9 +23,9 @@ flowchart LR
 
 | 구성요소 | 바이너리 | 하는 일 | 상태 |
 | --- | --- | --- | --- |
-| gateway | `cmd/gateway` | OpenAI 호환 HTTP 입구. 요청 검증 → 수용 제어(대기 한도) → 큐에 넣기 → 자기 파드 응답 List 에서 응답을 받아 돌려준다 | 상태 없음 (진행 중 요청만 메모리) |
-| worker | `cmd/worker` | 백엔드에 여유가 있을 때만 큐에서 작업을 꺼내, 가장 좋은 계층의 슬롯을 얻어 호출한다. 실패하면 다른 백엔드로 폴백, 결과를 응답 List 에 넣는다 | 상태 없음 |
-| mockllm | `cmd/mockllm` | vLLM(OpenAI 호환) 흉내. 지연·동시 한도·실패율을 설정·주입할 수 있다 | 메모리 |
+| gateway | `cmd/gateway` | OpenAI 호환 HTTP 입구. 요청 검증 → 수용 제어(대기 한도) → 큐에 넣기 → 자기 파드 응답 List 에서 응답을 받아 돌려준다. `stream: true` 면 조각을 SSE 로 흘려보내고, 응답을 못 받고 나가면 취소 키를 남긴다 | 상태 없음 (진행 중 요청만 메모리) |
+| worker | `cmd/worker` | 백엔드에 여유가 있을 때만 큐에서 작업을 꺼내, 가장 좋은 계층의 슬롯을 얻어 호출한다. 실패하면 다른 백엔드로 폴백, 결과를 응답 List 에 넣는다. 스트림 작업은 조각마다 넣고, 취소 키를 감시한다 | 상태 없음 |
+| mockllm | `cmd/mockllm` | vLLM(OpenAI 호환) 흉내. 지연·동시 한도·실패율을 설정·주입할 수 있고, SSE 스트림으로도 답한다 | 메모리 |
 | Redis | 공식 이미지 | 큐·슬롯·회로 차단·응답의 유일한 공유 상태. 영속성 없음 (ADR-010) | — |
 
 세 바이너리는 이미지 하나에 담고 Deployment 의 `command` 로 고른다 (ADR-015).
@@ -48,13 +48,13 @@ sequenceDiagram
   participant W as worker 고루틴
   participant B as 백엔드(mock / vLLM)
   C->>G: POST /v1/chat/completions
-  G->>G: 검증 (JSON · model · stream=false · 크기), 작업 id 생성
+  G->>G: 검증 (JSON · model · 크기), 작업 id 생성
   G->>R: XLEN · XINFO GROUPS → 대기 = XLEN − pending
   alt 대기 ≥ MAX_QUEUE
     G-->>C: 429 + Retry-After
   end
   G->>G: 대기자 등록(id) — XADD 보다 먼저
-  G->>R: XADD llmgw:jobs {id, reply_to=g1, deadline, body}
+  G->>R: XADD llmgw:jobs {id, v=2, stream, reply_to=g1, deadline, body}
   W->>R: slots.hasCapacity (Lua, 예약 안 함)
   W->>R: XREADGROUP COUNT 1 BLOCK 1s
   Note over W: 하트비트 시작 (읽은 때부터 Done 까지)
@@ -67,19 +67,53 @@ sequenceDiagram
     W->>R: slots.acquire (시도한 것·열린 것 제외) → b2
     W->>B: 재시도 (MAX_ATTEMPTS 까지, 마감 안에서만)
   end
-  W->>R: LPUSH replies:g1 {id, status, body, backend, attempts} + EXPIRE
+  W->>R: RPUSH replies:g1 {id, status, body, backend, attempts} + EXPIRE
   W->>R: XACK + XDEL · slots.release
   G->>R: (파드당 1개 루프) BLPOP replies:g1
   G->>G: id 로 대기자 채널 찾기
   G-->>C: 200 (+ X-Request-Id · X-LLMGW-Backend · X-LLMGW-Attempts)
 ```
 
+### 2.0 스트리밍 요청 (`stream: true`, ADR-035 ~ 052)
+
+위 흐름에서 백엔드 호출과 응답 전달 부분만 다르다. 나머지(수용 제어 · 큐 · 슬롯 · 폴백)는 같다.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as 클라이언트
+  participant G as gateway
+  participant R as Redis
+  participant W as worker 고루틴
+  participant B as 백엔드
+  C->>G: POST (stream: true)
+  G->>G: RegisterStream(id, 256) · XADD {v=2, stream=1}
+  W->>R: 취소 키 한 번 확인 · (재전달이면 마커 확인, §3.6)
+  W->>B: ChatStream (첫 조각까지만 폴백)
+  B-->>W: data 조각 …
+  W->>R: RPUSH replies:g1 {kind=chunk, seq=0, epoch, backend, attempts} + SET stream:{id}
+  G-->>C: 200 text/event-stream + 첫 data 줄 (Flush)
+  loop 조각마다
+    B-->>W: data 조각
+    W->>R: RPUSH {chunk, seq=n, epoch}
+    G-->>C: data 줄 (Flush)
+  end
+  B-->>W: [DONE]
+  W->>R: RPUSH {kind=end, seq=마지막+1}
+  G-->>C: data: [DONE]
+  Note over C,G: 클라이언트가 중간에 끊으면 G 가 SET cancel:{id}, 워커 감시 고루틴이 보고 백엔드 요청을 끊는다
+```
+
+- **첫 조각 전 실패**는 비스트리밍과 같다: 전체 응답(`kind` 없음)으로 상태 코드 + JSON 오류가 간다. 스트림 요청이어도 이 구간에서는 JSON 으로 답한다(ADR-046).
+- **첫 조각 뒤 실패**는 `abort` 메시지다. 게이트웨이는 오류 줄 한 줄을 쓰고 `[DONE]` 없이 닫는다(ADR-052).
+
 ### 2.1 클라이언트가 보는 응답 (ADR-005, 006)
 
 | 상황 | 상태 코드 | 본문 `error.type` |
 | --- | --- | --- |
 | 성공 | 200 | 백엔드 본문. `model` 만 `MODEL_NAME` 으로 바꾼다(200 JSON 본문에만) |
-| JSON 오류 · 필수 필드 없음 · `stream: true` | 400 | `invalid_request_error` |
+| 성공(스트림) | 200 · `Content-Type: text/event-stream` · `Cache-Control: no-cache` · `X-LLMGW-Backend` · `X-LLMGW-Attempts` | SSE `data:` 줄들 + `data: [DONE]`. 조각마다 `model` 을 바꾼다(`openai.RewriteModel`). 헤더는 첫 조각을 받은 뒤에 확정된다 |
+| JSON 오류 · 필수 필드 없음 | 400 | `invalid_request_error` |
 | `model` 이 `MODEL_NAME` 이 아님 | 404 | `model_not_found` |
 | 본문이 `MAX_BODY_BYTES` 초과 | 413 | `invalid_request_error` |
 | 대기 한도 초과 (수용 제어) | 429 + `Retry-After: 1` | `queue_full` |
@@ -92,6 +126,19 @@ sequenceDiagram
 
 오류 본문은 OpenAI 형식 `{"error":{"message","type","code"}}` 이다.
 
+**스트림이 시작된 뒤(이미 200)** 의 실패는 상태 코드를 바꿀 수 없으므로 SSE 오류 줄 한 줄로 알린 뒤 `[DONE]` 없이 연결을 닫는다. `{"error":{"message":"…","type":"upstream_error","code":"…"}}`:
+
+| 상황 | `code` | `streams_total{result}` |
+| --- | --- | --- |
+| 워커가 `abort` 를 보냄(백엔드 끊김 · 무소식 · 워커 죽음 뒤 회수) | 워커가 정한 값 | `upstream_error` |
+| 순번 누락(`Seq` 가 건너뜀) | `stream_interrupted` | `upstream_error` |
+| 분배기 채널이 넘침(클라이언트가 너무 느림) | `stream_interrupted` | `overflow` |
+| 조각 사이 `STREAM_IDLE_TIMEOUT` 초과 | `stream_idle_timeout` | `idle_timeout` |
+| 전체 `STREAM_MAX_DURATION + 5s` 초과 | `stream_timeout` | `timeout` |
+| 클라이언트가 끊음 · 쓰기 오류 | (쓸 곳이 없음) | `client_cancel` |
+
+`llmgw_gateway_requests_total{code}` 는 스트림이면 **헤더를 확정할 때 200 으로 굳는다.** 중간 실패는 `streams_total{result}` 로 본다.
+
 ### 2.2 요청 id
 
 - **작업 id 는 게이트웨이가 만든다**(16바이트 난수 hex). 대기자 map 의 키이자 큐·응답의 키다.
@@ -103,16 +150,17 @@ sequenceDiagram
 
 - Stream `llmgw:jobs`, 소비자 그룹 `workers`(키 접두사는 Stream 에만 붙는다). 그룹은 `XGROUP CREATE llmgw:jobs workers 0 MKSTREAM`(이미 있으면 `BUSYGROUP` 무시). 시작 ID 를 `0` 으로 해 그룹보다 먼저 들어온 작업도 읽는다.
 - 소비자 이름 `{POD_NAME}-{고루틴 번호}`, 회수 담당은 `{POD_NAME}-reclaim`.
-- 작업 필드: `id`, `reply_to`(게이트웨이 파드), `deadline_ms`, `enqueued_ms`, `body`(원 요청 JSON).
+- 작업 필드: `id`, `reply_to`(게이트웨이 파드), `deadline_ms`, `enqueued_ms`, `body`(원 요청 JSON), `v`(작업 형식 버전, 없으면 1, 지금은 `queue.JobVersion` = 2), `stream`(`"1"` 이면 스트리밍). 게이트웨이는 항상 `v=2` 로 넣는다(ADR-049). 읽는 쪽은 높은 버전도 정상 디코딩해 돌려주고 판단은 워커가 한다.
 
 ### 3.2 처리 고루틴 한 바퀴 (`WORKER_CONCURRENCY` 개가 돈다)
 
 1. **여유 확인 (예약하지 않음):** 후보 = 전체 − 회로 열린 백엔드. Lua `hasCapacity` 로 후보 중 빈 슬롯이 하나라도 있는지 본다. 없으면 백오프(50ms→200ms, 지터) 후 1로. **후보가 0개(모든 회로가 열림)면 기다릴 이유가 없으므로 바로 읽어서 5에서 즉시 502** 로 끝낸다.
 2. **읽기:** `XREADGROUP … COUNT 1 BLOCK 1000`. 없으면 1로.
-3. **하트비트 시작:** 별도 고루틴이 `HEARTBEAT_INTERVAL` 마다 Lua `heartbeat` 를 부른다 — `XPENDING` 으로 이 항목의 소유자가 **아직 나인지** 확인하고, 나일 때만 `XCLAIM … 0 id JUSTID` 로 idle 을 0 으로 되돌린다. 소유자가 바뀌었으면(다른 워커가 회수) 작업 ctx 를 취소하고 **응답·ACK 없이 손을 뗀다.** 하트비트는 읽은 때부터 `Done` 까지 돈다(슬롯을 기다리는 백오프 구간 포함).
+   **높은 버전 작업:** 읽은 작업의 `v` 가 `queue.JobVersion` 보다 크면 처리하지 않고 하트비트도 돌리지 않은 채 돌아간다(PEL 에 남아 새 버전 워커가 회수, `jobs_total{outcome="unsupported_version"}`, ADR-049).
+3. **하트비트 시작:** 별도 고루틴이 `HEARTBEAT_INTERVAL` 마다 Lua `heartbeat` 를 부른다 — `XPENDING` 으로 이 항목의 소유자가 **아직 나인지** 확인하고, 나일 때만 `XCLAIM … 0 id JUSTID` 로 idle 을 0 으로 되돌린다. 소유자가 바뀌었으면(다른 워커가 회수) 작업 ctx 를 취소하고 **응답·ACK 없이 손을 뗀다.** 하트비트는 읽은 때부터 `Done` 까지 돈다(슬롯을 기다리는 백오프 구간 포함). 쥐고 있는 슬롯이 있으면 같은 박자로 `slots.Renew` 도 한다(§5). 작업마다 감시 고루틴이 `CANCEL_POLL_INTERVAL` 마다 취소 키(§3.6)를 확인한다.
 4. **마감 확인:** `deadline_ms` 가 지났으면 호출하지 않고 `Done`, `outcome="expired"`. (게이트웨이는 이미 504 를 줬다.) 슬롯이 필요 없어서 포화 중에도 만료 작업은 여유가 생기는 대로 빠르게 치워진다.
 5. **시도 루프 (§5, §6):** 후보 = 전체 − 열린 것 − 이번 요청에서 시도한 것. **후보가 비었으면 바로 502.** 후보가 있는데 슬롯이 없으면 마감 안에서 백오프로 기다린다(마감이 지나면 4 와 같이 버린다).
-6. **마무리:** 응답 `Push` → `Done`(`XACK` + `XDEL`) → 슬롯 `Release` → 하트비트 중지.
+6. **마무리:** 응답 `Push`(스트림이면 조각을 이미 넣었고 `end` · `abort`) → `Done`(`XACK` + `XDEL`) → 슬롯 `Release` → 하트비트 중지.
 
 "여유가 있을 때만 읽기"라서, 백엔드가 모두 차 있으면 작업은 읽히지 않고 스트림에 대기로 남는다. 대기 수(§3.3)는 수용 제어의 신호, 스트림 길이(대기 + 처리 중)는 2단계 KEDA 의 신호다(ADR-029).
 
@@ -138,13 +186,34 @@ sequenceDiagram
 
 Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯·회로 상태가 모두 사라진다. `XREADGROUP` · `XAUTOCLAIM` 이 `NOGROUP` 오류를 받으면 `EnsureGroup` 을 다시 부르고 계속한다. 진행 중이던 요청은 응답을 못 받고 504 로 끝난다(의도한 한계).
 
+### 3.6 스트림 작업 · 취소 · 워커 죽음 (ADR-038 ~ 045)
+
+**읽은 직후(시도 전) 순서:** ① 높은 버전이면 돌려보냄 ② 취소 키가 이미 있으면 응답 없이 `Done`(`cancelled_total{phase="queued"}`) ③ 스트림이고 `Deliveries > 1` 이고 마커 `stream:{id}` 가 있으면 **다시 생성하지 않고** `abort`(epoch = `Deliveries`, `Seq` 1)를 넣고 `Done`(`outcome="stream_broken"`). 앞 워커가 이미 조각을 보냈다는 뜻이라 처음부터 다시 흘리면 클라이언트가 중복을 보기 때문이다(ADR-041).
+
+**스트림 시도:** 후보 · 슬롯 · 폴백 루프는 §5 · §6 과 같고 `Chat` 대신 `ChatStream` 을 부른다.
+- 첫 조각까지: 시간 상한 `min(ATTEMPT_TIMEOUT, 남은 마감)`. 이 구간의 실패 · 타임아웃만 폴백하고 회로 실패로 센다. `[DONE]` 만 오고 조각이 없으면 끊김으로 보고 폴백한다.
+- 첫 조각 뒤: 폴백하지 않는다(ADR-006). 조각마다 `PushChunk`(`Seq` 0 에 `Backend` · `Attempts`, epoch = `Deliveries`). 조각 사이 `STREAM_IDLE_TIMEOUT`, 백엔드 호출 시작부터 `STREAM_MAX_DURATION` 상한. 작업 마감(`deadline_ms`)은 첫 조각 뒤에는 자르지 않는다(ADR-042).
+- 끝: `io.EOF` → `end`(`Seq` = 마지막 조각 + 1). `ErrStreamBroken` · 읽기 오류 → `abort` + 회로 실패(`outcome="stream_broken"`). 무소식 · 전체 상한 → `abort`, 회로 실패 아님(`outcome="upstream_error"`). 취소 → 아무것도 넣지 않음. 어느 경우든 슬롯을 돌려주고 `Done`. `PushChunk` 가 실패하면 스트림을 멈추고 작업을 남긴다(회수되면 ③ 으로 `abort`).
+
+**취소(ADR-038 · 044 · 045):** 게이트웨이가 종결 메시지(전체 응답 · `end` · `abort`)를 받지 못하고 나가면(클라이언트 끊김 · 504 · 쓰기 오류 · 넘침 · 무소식) `cancel:{id}` = `1` 을 `SET`(만료 `REQUEST_TIMEOUT + STREAM_MAX_DURATION`, 스트림 · 비스트리밍 모두). 워커 감시 고루틴이 이를 보면 작업 ctx 를 원인 `errCancelled` 와 함께 끊어 백엔드 요청을 닫는다. 취소된 작업은 응답을 넣지 않고 슬롯을 돌려준 뒤 `Done`(XACK + XDEL)하며 회로에는 실패로 세지 않는다(`jobs_total{outcome="cancelled"}`, `cancelled_total{phase}` = `queued` · `waiting`(첫 조각 전) · `streaming`). 하트비트로 소유권을 잃은 취소(`abandoned`)와는 구분한다.
+
+**워커 죽음:** 하트비트가 끊기면 §3.4 로 다른 워커가 회수한다. 그 작업이 스트림이고 마커가 있으면 ③ 으로 `abort` 만 넣는다. 게이트웨이는 epoch 가 더 높은 `abort` 만 받아들인다(§4).
+
 ## 4. 응답 전달 (ADR-014)
 
 - 게이트웨이는 `POD_NAME`(downward API)으로 `replies:{POD_NAME}` 를 자기 응답 List 로 쓴다.
-- 파드당 **분배기 루프 하나**가 `BLPOP replies:{POD_NAME} 1` 을 돌며(go-redis 의 `BLPOP` 은 ctx 를 취소해도 진행 중인 1초 블록이 끝나야 돌아오므로, 종료는 최대 약 1초 늦다) 응답 `id` 로 `map[id]chan Reply`(버퍼 1)의 대기자에게 넘긴다. 대기자가 없으면(타임아웃·클라이언트 끊김·중복) 버리고 orphan 을 센다. 넘길 때 막히지 않는다.
+- 파드당 **분배기 루프 하나**가 `BLPOP replies:{POD_NAME} 1` 을 돌며(go-redis 의 `BLPOP` 은 ctx 를 취소해도 진행 중인 1초 블록이 끝나야 돌아오므로, 종료는 최대 약 1초 늦다) 응답 `id` 로 `map[id]chan Reply`(버퍼 1)의 대기자에게 넘긴다. 대기자가 없으면(타임아웃·클라이언트 끊김·중복) 버리고 orphan 을 센다(전체 응답은 `orphan_replies_total`, 조각 · 끝 메시지는 `orphan_chunks_total`). 넘길 때 막히지 않는다. 꺼낸 메시지 수는 `dispatcher_pops_total`(ADR-048).
 - 분배기의 `Ready()` 는 **루프가 도는지만** 본다. Redis 오류로 바뀌지 않는다(§10 readiness 와 같은 이유).
 - 대기자는 **`XADD` 전에 등록**한다(응답이 등록보다 먼저 오는 경쟁 방지). `XADD` 가 실패하면 등록을 풀고 503.
-- 워커는 `LPUSH` 뒤 `EXPIRE replies:{pod} REPLY_TTL`(60초). 죽은 게이트웨이 파드의 List 는 만료로 사라진다.
+- 워커는 `RPUSH`(분배기는 `BLPOP` 이라 **먼저 넣은 것이 먼저 나온다**, ADR-040) 뒤 `EXPIRE replies:{pod} REPLY_TTL`(60초). 죽은 게이트웨이 파드의 List 는 만료로 사라진다.
+
+### 4.1 스트림 메시지 (ADR-037 · 040 · 041)
+
+- `reply.Reply` 에 `Kind`(`""` = 전체 응답, `chunk`, `end`, `abort`) · `Seq`(0 부터) · `Epoch`(= `Deliveries`) · `Chunk`(SSE `data:` 뒤의 내용 그대로)를 더했다(모두 `omitempty` 라 옛 JSON 모양 유지). `abort` 는 `Chunk` 에 오류 JSON 을 싣는다.
+- `PushChunk` 는 트랜잭션 없는 파이프라인으로 `RPUSH` + `EXPIRE`, `Seq` 0 이면 마커 `SET stream:{id} epoch EX REPLY_TTL` 도 같이 쓴다.
+- **대기자:** 스트림은 `RegisterStream(id, 256)`. 보내기는 논블로킹이라 채널이 가득 차면 등록을 풀고 채널을 닫는다(끝 메시지 없이 닫힘 = 넘침, `stream_overflow_total`). 같은 파드의 다른 대기자는 막히지 않는다. 스트림 대기자는 `end` · `abort` · 전체 응답을 받을 때 등록을 푼다.
+- **수신 규칙(`reply.StreamState`):** 처음 받은 메시지의 epoch 가 기준. 더 낮은 epoch 는 버린다(옛 워커). 더 높은 epoch 는 `abort` 만 받아들인다(회수한 워커가 마커를 보고 보낸 것). 같은 epoch 에서 `Seq` 가 기대값보다 작으면 중복이라 버리고, 크면 누락이라 `abort`(`stream_interrupted`)로 끝낸다. 첫 메시지가 `Seq > 0` 이면 앞부분 누락으로 `abort`. 첫 메시지 뒤의 전체 응답은 버린다.
+- **Redis 쓰기량:** 조각마다 `RPUSH` + `EXPIRE` 한 번의 왕복이다(ADR-039 묶어 보내기는 측정 뒤 결정, `stream_redis_pushes_total` 로 센다).
 - Redis 연결 수는 요청 수와 무관하게 파드당 (분배기 1 + 명령용 풀)로 고정된다.
 
 ## 5. 나눠 보내기 — 전역 슬롯 (ADR-008)
@@ -153,8 +222,9 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 - **`hasCapacity` (Lua, 예약 없음):** 후보마다 만료 임대를 지우고 `ZCARD < limit` 인 것이 하나라도 있으면 참.
 - **`acquire` (Lua, 원자적):** 후보와 각자의 계층·한도를 받는다. 만료 임대를 지우고, **가장 낮은 계층 번호 안에서 빈 슬롯(`limit − ZCARD`)이 가장 많은** 백엔드에 `ZADD token now+SLOT_LEASE`. 동점이면 인자 순서. 없으면 `nil`.
 - **`release`:** `ZREM`.
+- **`renew`(Lua, ADR-043):** 그 토큰이 아직 살아 있을 때만 점수를 `now + SLOT_LEASE` 로 늘리고 참, 없으면(만료 · 반납) 거짓. 만료된 슬롯을 되살리지 않는다.
 - 슬롯은 **작업을 읽은 뒤에** 얻으므로 쉬는 고루틴은 슬롯을 쥐지 않는다. 그래서 계층 우선이 지켜지고(낮은 부하에선 계층 1만 쓰임), 폴백하는 고루틴이 쉬는 고루틴 때문에 굶지 않는다.
-- `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5초(파생값, 설정 아님). 슬롯은 시도 하나 동안만 쥐므로 갱신하지 않는다(`// yagni:`). 워커가 죽어도 임대가 만료되면 풀린다.
+- `SLOT_LEASE`(기본 15s)는 이제 설정이다. 스트림은 `ATTEMPT_TIMEOUT` 보다 길 수 있어 임대를 고정 길이로 두고, 슬롯을 쥔 동안 하트비트(`HEARTBEAT_INTERVAL` 5s)가 `Renew` 로 늘린다. 워커가 죽으면 갱신이 멈춰 `SLOT_LEASE` 뒤에 풀린다. `Renew` 가 거짓이면 워커는 경고 로그만 남기고 계속한다(§14).
 - 백오프 상한 200ms 는 포화 때 슬롯이 풀리고 다시 쓰일 때까지 최대 200ms 의 빈틈을 만든다. 반납 알림(Pub/Sub)은 2단계 숫자를 보고 정한다(`// yagni:`).
 
 ## 6. 폴백과 회로 차단 (ADR-009)
@@ -174,15 +244,16 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
   - `llmgw:cb:fail:{backend}` = 연속 실패 수. `INCR` 하면서 `EXPIRE BREAKER_WINDOW`(60초)를 건다. 오래전 실패가 쌓여 있다가 한 번의 실패로 열리는 일을 막는다. `Success` 면 `DEL`.
   - 연속 실패가 `BREAKER_FAILURES`(5)에 닿으면 `SET llmgw:cb:open:{backend} 1 PX BREAKER_OPEN`(10초) 하고 카운터를 지운다.
   - 열려 있는 동안 후보에서 빠진다. 만료되면 다시 후보가 된다(반열림 시험 호출 없음, 다시 실패하면 곧 다시 열림, `// yagni:`).
-- 스트리밍(3단계 이후)의 제약: 첫 조각을 보낸 뒤에는 폴백할 수 없다 (ADR-006).
+- **스트리밍:** 폴백 · 회로 판정은 **첫 조각까지**의 결과로 한다. 첫 조각 전 실패 · 타임아웃은 위 표와 같이 다른 백엔드로 재시도하고 `Fail` 로 센다. 첫 조각을 받은 뒤에는 폴백하지 않으며(ADR-006), 정상 종료는 `Success`, `ErrStreamBroken` · 읽기 오류는 `Fail`, 무소식 · 전체 상한은 세지 않는다. 클라이언트 취소는 실패로 세지 않는다.
 
 ## 7. 모의 백엔드 `mockllm`
 
 - `POST /v1/chat/completions`, `GET /v1/models`, `GET /healthz`, `GET /metrics`, `PUT /admin/fault`.
 - 응답은 결정적이다: 마지막 user 메시지로 만든 고정 문장, `usage` 토큰 수는 공백 단위 근사, `max_tokens` 를 지킨다.
+- **스트림(`stream: true`):** `Content-Type: text/event-stream`. 기본 지연 + 지터 뒤 role 조각(내용 없음) → 단어(토큰)마다 `MOCK_PER_TOKEN_MS` 간격의 내용 조각 → `finish_reason` 조각 → (`stream_options.include_usage` 면) usage 조각 → `data: [DONE]`. 조각마다 `Flush`. 동시 한도 · `inflight` 는 스트림이 끝날 때까지 쥔다. 클라이언트가 끊으면 바로 멈추고 `code="499"` 로 센다. 내용 조각을 이으면 비스트리밍 응답의 내용과 같다.
 - 지연 = `MOCK_LATENCY_MS` + 균등 지터(`MOCK_LATENCY_JITTER_MS`, `MOCK_SEED` 로 재현) + `MOCK_PER_TOKEN_MS` × 출력 토큰. 요청 ctx 가 끊기면 바로 멈춘다.
 - 동시 처리가 `MOCK_MAX_CONCURRENCY` 를 넘으면 바로 429. 확률 `MOCK_FAIL_RATE` 로 500.
-- `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. 준 필드만 바뀌고(부분 갱신), `latency_ms` 는 기본 지연만 바꾼다(지터·토큰당은 그대로). 응답은 현재 값. 모르는 필드·범위 밖 값은 400.
+- `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. 준 필드만 바뀌고(부분 갱신), `latency_ms` 는 기본 지연만 바꾼다(지터·토큰당은 그대로). 응답은 현재 값. 모르는 필드·범위 밖 값은 400. 스트림용으로 `stream_break_after`(N 번째 조각 뒤 `panic(http.ErrAbortHandler)` 로 연결을 끊음 · 지표 `code="broken"`) · `stream_stall_after`(N 번째 조각 뒤 클라이언트가 끊을 때까지 멈춤)가 있다(0 = 끔). `fail_rate` 는 첫 조각 전에만 작동한다.
 - 처리 순서: 400/404 검증 → 동시 한도 429 → 실패 확률 500(지연 없이 즉시) → 지연 → 200. 클라이언트가 지연 중 끊으면 아무것도 쓰지 않고 `code="499"` 로 센다. Service 를 클러스터 밖에 열지 않는다. 이미지가 distroless(셸·curl 없음)라 클러스터에서는 `kubectl port-forward` 로 부른다.
 
 ## 8. 설정 (환경변수, 시작할 때 한 번 검증)
@@ -198,6 +269,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | gateway | `REQUEST_TIMEOUT` | `60s` | 요청 마감 |
 | gateway | `MAX_BODY_BYTES` | `1048576` | |
 | gateway | `SHUTDOWN_DELAY` | `5s` | SIGTERM 뒤 readiness 를 내리고 새 요청을 받으며 기다리는 시간 |
+| gateway · worker | `STREAM_IDLE_TIMEOUT` / `STREAM_MAX_DURATION` | `10s` / `35s` | 스트림 조각 사이 무소식 상한 / 스트림 전체 상한. 게이트웨이는 전체 상한에 5s 를 더해 쓴다. 검증: `IDLE` < `MAX`(gateway 는 `IDLE` > 0) |
 | worker | `LISTEN_ADDR` | `:8001` | `/metrics` · `/healthz` 만 |
 | worker | `BACKENDS` | (필수) | JSON 배열, 아래 |
 | worker | `WORKER_CONCURRENCY` | `4` | 파드당 처리 고루틴 수 (ADR-016) |
@@ -207,16 +279,18 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | worker | `HEARTBEAT_INTERVAL` / `CLAIM_MIN_IDLE` | `5s` / `15s` | 검증: `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` |
 | worker | `MAX_DELIVERIES` / `REPLY_TTL` | `3` / `60s` | |
 | worker | `CONSUMER_GC_INTERVAL` / `CONSUMER_GC_IDLE` | `1m` / `10m` | 남은 소비자 정리 주기 · 기준(§15.6). 검증: `CONSUMER_GC_IDLE` ≥ 10 × `CLAIM_MIN_IDLE` |
-| worker | `SHUTDOWN_TIMEOUT` | `40s` | 종료 때 진행 중 작업을 기다리는 상한. 넘으면 손을 떼고 회수에 맡긴다 |
+| worker | `SLOT_LEASE` / `CANCEL_POLL_INTERVAL` | `15s` / `1s` | 슬롯 임대 길이(하트비트가 갱신) / 취소 키 확인 주기. 검증: `SLOT_LEASE` ≥ 2 × `HEARTBEAT_INTERVAL` |
+| worker | `SHUTDOWN_TIMEOUT` | `40s` | 종료 때 진행 중 작업을 기다리는 상한. 넘으면 손을 떼고 회수에 맡긴다. 검증: `STREAM_MAX_DURATION + 5s` ≤ 이 값(0 이면 건너뜀 — 테스트가 죽은 워커를 흉내 낼 때) |
 | mockllm | `LISTEN_ADDR` · `MOCK_MODEL` · `MOCK_LATENCY_MS` · `MOCK_LATENCY_JITTER_MS` · `MOCK_PER_TOKEN_MS` · `MOCK_MAX_CONCURRENCY` · `MOCK_FAIL_RATE` · `MOCK_SEED` | `:8000` · `mock-model` · `200` · `50` · `5` · `16` · `0` · `1` | |
 
 **시간 값의 관계** (서로 어긋나면 시작할 때 오류로 종료):
 
-- `SLOT_LEASE` = `ATTEMPT_TIMEOUT` + 5s > 시도 하나의 최대 길이.
+- `SLOT_LEASE` ≥ 2 × `HEARTBEAT_INTERVAL` (갱신이 한 번 늦어도 임대가 끊기지 않는다). 임대는 더 이상 `ATTEMPT_TIMEOUT` 에 묶이지 않는다.
+- `STREAM_IDLE_TIMEOUT` < `STREAM_MAX_DURATION`, 워커 `STREAM_MAX_DURATION` + 5s ≤ `SHUTDOWN_TIMEOUT`.
 - `CLAIM_MIN_IDLE` ≥ 3 × `HEARTBEAT_INTERVAL` (하트비트를 두 번 놓쳐도 회수되지 않는다).
 - `CONSUMER_GC_IDLE` ≥ 10 × `CLAIM_MIN_IDLE` (살아 있는 소비자는 짧은 주기로 읽으므로 걸리지 않는다).
 - 워커 `terminationGracePeriodSeconds`(45) > `SHUTDOWN_TIMEOUT`(40).
-- 게이트웨이 `terminationGracePeriodSeconds`(75) > `SHUTDOWN_DELAY`(5) + `Shutdown` 상한(`REQUEST_TIMEOUT` + 5s = 65). (T6 리뷰에서 70 → 75 로 바로잡음: 같으면 SIGKILL 과 겹친다.)
+- 게이트웨이 `terminationGracePeriodSeconds`(110) > `SHUTDOWN_DELAY`(5) + `Shutdown` 상한(`REQUEST_TIMEOUT` + `STREAM_MAX_DURATION` + 5s = 100). 게이트웨이는 첫 조각까지(`REQUEST_TIMEOUT`)와 스트림 전체(`STREAM_MAX_DURATION`)를 모두 쥘 수 있어서 75 에서 올렸다(ADR-042). (T6 리뷰에서 같으면 SIGKILL 과 겹침을 확인.)
 - `REPLY_TTL`(60) ≥ `REQUEST_TIMEOUT` 은 필요 없다(응답 List 는 계속 비워지고, TTL 은 죽은 파드의 List 를 치우는 용도다).
 
 `BACKENDS` 예 (ConfigMap, 1단계 local 오버레이):
@@ -242,8 +316,21 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_gateway_request_duration_seconds` | histogram · `code` | gateway |
 | `llmgw_gateway_queue_rejected_total` | counter | gateway |
 | `llmgw_gateway_inflight` | gauge | gateway |
-| `llmgw_gateway_orphan_replies_total` | counter | gateway |
-| `llmgw_worker_jobs_total` | counter · `outcome`(ok · upstream_error · client_error · no_backend · expired · poisoned · abandoned) | worker |
+| `llmgw_gateway_orphan_replies_total` | counter (대기자 없는 전체 응답) | gateway |
+| `llmgw_gateway_orphan_chunks_total` | counter (대기자 없는 조각 · 끝 메시지) | gateway |
+| `llmgw_gateway_dispatcher_pops_total` | counter (분배기가 `BLPOP` 으로 꺼낸 메시지 수, ADR-048) | gateway |
+| `llmgw_gateway_stream_overflow_total` | counter (분배기 채널 넘침) | gateway |
+| `llmgw_gateway_stream_ttft_seconds` | histogram (요청 받음 → 첫 조각 `Flush`, ADR-047) | gateway |
+| `llmgw_gateway_stream_inter_chunk_seconds` | histogram (클라이언트로 나간 조각 사이 간격) | gateway |
+| `llmgw_gateway_stream_duration_seconds` | histogram (요청 받음 → 스트림 끝) | gateway |
+| `llmgw_gateway_streams_total` | counter · `result`(done · upstream_error · client_cancel · timeout · idle_timeout · overflow, 첫 조각 전 결과도 셈) | gateway |
+| `llmgw_gateway_stream_chunks_total` | counter (클라이언트로 flush 한 조각) | gateway |
+| `llmgw_gateway_cancels_sent_total` | counter (취소 키를 쓴 횟수) | gateway |
+| `llmgw_worker_jobs_total` | counter · `outcome`(ok · upstream_error · client_error · no_backend · expired · poisoned · abandoned · cancelled · stream_broken · unsupported_version) | worker |
+| `llmgw_worker_stream_ttft_seconds` | histogram · `backend` (백엔드 호출 → 첫 조각, ADR-047) | worker |
+| `llmgw_worker_stream_chunks_total` | counter · `backend` | worker |
+| `llmgw_worker_stream_redis_pushes_total` | counter (조각 `PushChunk` 횟수, ADR-039) | worker |
+| `llmgw_worker_cancelled_total` | counter · `phase`(queued · waiting · streaming) | worker |
 | `llmgw_worker_queue_wait_seconds` | histogram (넣음 → 읽음) | worker |
 | `llmgw_worker_capacity_waits_total` | counter (여유 확인 또는 시도 루프에서 슬롯이 없어 기다린 횟수) | worker |
 | `llmgw_worker_backend_requests_total` | counter · `backend` · `result`(ok · client_error · busy · error · timeout) | worker |
@@ -286,8 +373,8 @@ deploy/
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
 - **프로브:** gateway `/readyz`(분배기 동작 중이고 종료 중이 아님. **Redis 상태는 보지 않는다** — Redis 장애 때 모든 게이트웨이가 Endpoints 에서 빠져 연결 거부가 나가는 것보다, 받아서 503 JSON 을 주는 편이 낫다), `/healthz`(프로세스 살아 있음). worker `/healthz`. mock `/healthz`.
 - **종료 순서:**
-  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 `REQUEST_TIMEOUT` + 5s 까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 75`. Redis 연결 풀은 32 로 고정한다(요청 수와 무관, ADR-014. 부하에서 풀 대기가 생기는지는 2단계에서 본다).
-  - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
+  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 `REQUEST_TIMEOUT` + `STREAM_MAX_DURATION` + 5s 까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 110`. Redis 연결 풀은 32 로 고정한다(요청 수와 무관, ADR-014. 부하에서 풀 대기가 생기는지는 2단계에서 본다).
+  - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업(스트림은 `STREAM_MAX_DURATION` 35s 안에 끝남)을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
 - **자원 (작게, 규칙 9):** requests / limits — gateway·worker 50m·64Mi / 500m·128Mi, mock 20m·32Mi / 200m·64Mi, redis 50m·64Mi / 500m·192Mi. 1단계에 떠 있는 파드는 8개.
 - **보안 기본:** 비루트, `readOnlyRootFilesystem: true`, distroless.
 - **2단계:** worker 확장은 `components/scale-keda`(ScaledObject, §15.4)가 맡는다. gateway 는 고정 2(ADR-025).
@@ -315,10 +402,10 @@ internal/config     # 환경변수 읽기·검증 도우미
 internal/openai     # 요청·응답·오류 타입, 검증, 오류 JSON 쓰기
 internal/redistest  # 테스트 도우미: TEST_REDIS_ADDR 연결, 없으면 Skip, 테스트별 키 접두사, Eventually
 internal/queue      # Stream: 그룹 · 넣기 · 읽기 · Done · 하트비트(소유권 확인) · 회수 · lag
-internal/reply      # 응답 List: 넣기(워커) · 분배기(게이트웨이)
-internal/slots      # 전역 슬롯 Lua: hasCapacity · acquire · release
+internal/reply      # 응답 List: 넣기 · 조각 넣기 · 마커 · 취소 키 · 분배기 · StreamState(수신 규칙)
+internal/slots      # 전역 슬롯 Lua: hasCapacity · acquire · renew · release
 internal/breaker    # 회로 차단: Fail · Success · Open
-internal/backend    # BACKENDS 파싱·검증, 백엔드 HTTP 호출, 결과 분류
+internal/backend    # BACKENDS 파싱·검증, 백엔드 HTTP 호출(Chat · ChatStream), 결과 분류
 internal/worker     # 처리 루프 · 회수 루프 · 종료
 internal/gateway    # HTTP 핸들러 · 수용 제어 · 대기 · 종료
 internal/mockllm    # 모의 서버 핸들러 · 장애 주입
@@ -357,6 +444,12 @@ LLM 요청 처리 시간의 대부분은 백엔드(GPU) 응답을 **기다리는
 | Redis 재시작 시 진행 중 요청은 504 | 영속성 없음(ADR-010). 그룹은 자동 복구 |
 | 게이트웨이 파드가 죽으면 그 파드의 대기 요청은 사라진다 | 클라이언트 연결도 같이 끊긴다(ADR-014) |
 | KEDA 급증 첫 60초 429 가 21%(§15.5 기준 3 의 5% 미달) | 확장 정책이 15초마다 4개라 1 → 12 에 약 45 ~ 60초 걸린다(추정). 정책 조정 실험은 하지 않았다(ADR-030) |
+| 큐에서 기다리다 취소된 작업이 읽힐 때까지 `XLEN`(= KEDA 신호) 을 부풀린다 | 취소 키는 워커가 읽을 때 확인하므로 그 전까지 남는다. 읽히면 응답 없이 바로 `Done`(ADR-050). 수용 제어의 대기 수도 같은 만큼 늘어난다 |
+| 게이트웨이 파드가 죽으면 워커는 스트림 상한(`STREAM_MAX_DURATION`)까지 계속 생성한다 | 죽은 파드는 취소 키를 못 쓴다. 응답은 만료되는 List 로 가고 슬롯은 그동안 묶인다 |
+| 이번 한 번의 섞인 버전 배포(ADR-049): 옛 워커는 버전 규칙이 없다 | 옛 워커가 `v=2` 작업을 처리하면 스트림 요청에 전체 응답(200)을 보낸다. 게이트웨이가 그 본문을 그대로 `text/event-stream` 으로 쓴다. 한 번 지나가면 사라진다 |
+| 슬롯 `Renew` 가 거짓(임대 만료)이어도 워커는 경고만 남기고 계속한다 | 그 사이 다른 워커가 슬롯을 얻으면 백엔드 한도를 잠깐 넘을 수 있다. 정상 상태에선 하트비트 5s < 임대 15s 라 일어나지 않는다 |
+| 높은 버전 작업을 같은 워커의 회수 루프가 다시 집어 `unsupported_version` 을 마감까지 여러 번 센다 | 처리는 하지 않고 PEL 에 남아 새 버전 워커가 가져간다. 지표만 부풀 뿐 정확성 문제는 없다 |
+| 스트림 `requests_total{code}` 는 헤더를 확정할 때 200 으로 굳는다 | 상태 코드는 바꿀 수 없다. 중간 실패는 `streams_total{result}` 로 본다(§2.1) |
 | 강제 종료된 워커 파드의 소비자 이름이 그룹에 남는다 | 정상 종료는 `DELCONSUMER` 로 지우지만 SIGKILL 은 못 한다(V1 에서 확인: pending 0 인 소비자 5개 잔존). 작업은 회수되니 정확성엔 문제없고, 목록만 길어진다. → 2단계에서 회수 루프가 정리한다(ADR-026, §15.6) |
 
 ## 15. 2단계: 관측 · 확장 · 부하 측정 (ADR-021 ~ 027)
