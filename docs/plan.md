@@ -680,3 +680,11 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 
 ### 메인 — 진짜 vLLM 지표 읽힘 확인 (ADR-058 · 066)
 `deploy-local.sh vllm` 뒤 채팅 요청 없이: 수집기 `/metrics` 의 `llmgw_collector_scrapes_total{backend="vllm",result="ok"}` 가 5초마다 오르고, Redis `HGETALL llmgw:load:vllm` 에 다섯 필드(값은 길이 · 형식만 보고), `PTTL` ≤ 15000. 끝나면 앱을 내린다.
+
+## 다음 — weather-chat 연결 (ADR-069, 윤곽)
+1. **V5** 비교 측정과 메인의 진짜 vLLM 지표 읽힘 확인(위 절) → architecture §15.8 · progress 기록.
+2. **푸시**(사용자 승인 뒤).
+3. **이전:** weather-chat 과 게이트웨이를 모델 서버 PC 의 WSL 로. 먼저 정할 것: WSL 의 k8s 종류 · 메모리 나누기(규칙 9 변경).
+4. **연결:** weather-chat 의 vLLM 주소를 기능 플래그로 게이트웨이로 바꾼다(바로 가는 길은 폴백). weather-chat 쪽 변경은 그 저장소의 세션이 한다.
+5. **관측:** 실제 트래픽의 TTFT · 대기 · 거절 · 폴백 숫자를 기록하고 블로그에 쓴다.
+세부 명세는 각 결정을 받은 뒤 쓴다.
