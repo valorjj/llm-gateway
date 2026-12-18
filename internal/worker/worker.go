@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"slices"
@@ -29,6 +30,7 @@ import (
 // Chatter calls one backend. *backend.Client implements it.
 type Chatter interface {
 	Chat(ctx context.Context, b backend.Backend, body []byte) (status int, respBody []byte, err error)
+	ChatStream(ctx context.Context, b backend.Backend, body []byte) (st *backend.Stream, status int, errBody []byte, err error)
 }
 
 // Options configures a Worker. Durations and counts follow architecture.md §8.
@@ -52,6 +54,16 @@ type Options struct {
 	MaxDeliveries     int64
 	ReplyTTL          time.Duration
 
+	// Streaming (ADR-041 ~ 045). StreamIdleTimeout bounds the silence between
+	// chunks, StreamMaxDuration the whole stream (both start counting once the
+	// backend call starts / a chunk arrives). SlotLease is how long a slot
+	// lives without a Renew; the heartbeat renews it. CancelPollInterval is how
+	// often a job looks for its cancel key.
+	StreamIdleTimeout  time.Duration
+	StreamMaxDuration  time.Duration
+	SlotLease          time.Duration
+	CancelPollInterval time.Duration
+
 	// Leftover-consumer cleanup (architecture.md §15.6): every ConsumerGCInterval
 	// consumers with nothing pending and quiet for ConsumerGCIdle are deleted.
 	ConsumerGCInterval time.Duration
@@ -67,8 +79,9 @@ type Options struct {
 	Now        func() time.Time      // nil: time.Now (job deadlines are wall-clock ms)
 }
 
-// slotLeaseMargin is added to AttemptTimeout to get the slot lease (§5).
-const slotLeaseMargin = 5 * time.Second
+// shutdownMargin is the room Validate demands between STREAM_MAX_DURATION and
+// SHUTDOWN_TIMEOUT so a stream can end (abort included) before the pod is killed.
+const shutdownMargin = 5 * time.Second
 
 // Validate checks the values and their time relations (§8). It does not need
 // a Redis connection, so main can fail fast before dialing.
@@ -93,6 +106,13 @@ func (o *Options) Validate() error {
 	chk(o.ConsumerGCInterval > 0, "CONSUMER_GC_INTERVAL must be > 0")
 	chk(o.ConsumerGCIdle >= 10*o.ClaimMinIdle, "CONSUMER_GC_IDLE must be >= 10 x CLAIM_MIN_IDLE")
 	chk(o.ShutdownTimeout >= 0, "SHUTDOWN_TIMEOUT must be >= 0")
+	chk(o.StreamIdleTimeout > 0, "STREAM_IDLE_TIMEOUT must be > 0")
+	chk(o.StreamMaxDuration > 0, "STREAM_MAX_DURATION must be > 0")
+	chk(o.StreamIdleTimeout < o.StreamMaxDuration, "STREAM_IDLE_TIMEOUT must be < STREAM_MAX_DURATION")
+	chk(o.SlotLease >= 2*o.HeartbeatInterval, "SLOT_LEASE must be >= 2 x HEARTBEAT_INTERVAL")
+	chk(o.CancelPollInterval > 0, "CANCEL_POLL_INTERVAL must be > 0")
+	// yagni: ShutdownTimeout 0 means "abandon at once" (tests imitate a dead worker), so no margin is needed.
+	chk(o.ShutdownTimeout == 0 || o.StreamMaxDuration+shutdownMargin <= o.ShutdownTimeout, "STREAM_MAX_DURATION + 5s must be <= SHUTDOWN_TIMEOUT")
 	return errors.Join(errs...)
 }
 
@@ -107,6 +127,10 @@ type metrics struct {
 	reclaimed     prometheus.Counter
 	consDeleted   prometheus.Counter
 	inflight      prometheus.Gauge
+	ttft          *prometheus.HistogramVec
+	chunks        *prometheus.CounterVec
+	pushes        prometheus.Counter
+	cancelled     *prometheus.CounterVec
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -125,9 +149,15 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		reclaimed:     prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_reclaimed_total", Help: "Jobs taken over from dead workers."}),
 		consDeleted:   prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_consumers_deleted_total", Help: "Leftover empty consumers removed."}),
 		inflight:      prometheus.NewGauge(prometheus.GaugeOpts{Name: "llmgw_worker_inflight", Help: "Jobs being processed now."}),
+		ttft: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name: "llmgw_worker_stream_ttft_seconds", Help: "Backend call start to first stream chunk.",
+			Buckets: []float64{.05, .1, .25, .5, 1, 2.5, 5, 10, 20, 30}}, []string{"backend"}),
+		chunks:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_stream_chunks_total", Help: "Stream chunks pushed."}, []string{"backend"}),
+		pushes:    prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_stream_redis_pushes_total", Help: "Redis pushes made for streams (chunks, end, abort)."}),
+		cancelled: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_cancelled_total", Help: "Jobs stopped because the client left, by phase."}, []string{"phase"}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed, m.consDeleted, m.inflight)
+		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed, m.consDeleted, m.inflight, m.ttft, m.chunks, m.pushes, m.cancelled)
 	}
 	return m
 }
@@ -168,7 +198,7 @@ func New(o Options) (*Worker, error) {
 		log:    o.Logger,
 		now:    o.Now,
 		q:      queue.New(o.Redis, o.Prefix),
-		slots:  slots.New(o.Redis, o.Prefix, o.AttemptTimeout+slotLeaseMargin),
+		slots:  slots.New(o.Redis, o.Prefix, o.SlotLease),
 		br:     breaker.New(o.Redis, o.Prefix, o.BreakerFailures, o.BreakerOpen, o.BreakerWindow),
 		m:      newMetrics(o.Registerer),
 		byName: map[string]backend.Backend{},
@@ -374,21 +404,69 @@ const (
 	outExpired     = "expired"
 	outPoisoned    = "poisoned"
 	outAbandoned   = "abandoned"
+
+	outCancelled          = "cancelled"
+	outStreamBroken       = "stream_broken"
+	outUnsupportedVersion = "unsupported_version"
 )
+
+// Cancel causes of a job context. Anything else (parent cancelled) means the
+// worker is shutting down.
+var (
+	errCancelled = errors.New("worker: client cancelled the request")
+	errLost      = errors.New("worker: job taken over by another worker")
+)
+
+// Stream timer causes (request context of one backend stream call).
+var (
+	errFirstTimeout = errors.New("worker: no first chunk in time")
+	errIdle         = errors.New("worker: stream idle")
+	errMaxDuration  = errors.New("worker: stream too long")
+)
+
+// cancel phases for llmgw_worker_cancelled_total.
+const (
+	phaseQueued    = "queued"
+	phaseWaiting   = "waiting"
+	phaseStreaming = "streaming"
+)
+
+// held is the slot a job currently holds, shared with the heartbeat so it can
+// renew the lease (ADR-043).
+type held struct {
+	mu          sync.Mutex
+	name, token string
+}
+
+func (h *held) set(name, token string) { h.mu.Lock(); h.name, h.token = name, token; h.mu.Unlock() }
+func (h *held) get() (string, string)  { h.mu.Lock(); defer h.mu.Unlock(); return h.name, h.token }
 
 // process handles one delivered job from the heartbeat start to Done.
 func (w *Worker) process(ctx context.Context, consumer string, d *queue.Delivery) {
+	if d.Job.Version > queue.JobVersion {
+		// A newer gateway wrote this job; leave it pending for a worker that
+		// understands it (ADR-049). No heartbeat, so it stays reclaimable.
+		w.log.Warn("job has unsupported version, left pending", "request_id", d.Job.ID, "version", d.Job.Version)
+		w.m.jobs.WithLabelValues(outUnsupportedVersion).Inc()
+		return
+	}
 	w.m.inflight.Inc()
 	defer w.m.inflight.Dec()
-	jobCtx, cancel := context.WithCancel(ctx)
-	hbDone := make(chan struct{})
+	jobCtx, cancel := context.WithCancelCause(ctx)
+	h := &held{}
+	var bg sync.WaitGroup
+	bg.Add(2)
 	go func() {
-		defer close(hbDone)
-		w.heartbeat(jobCtx, cancel, consumer, d)
+		defer bg.Done()
+		w.heartbeat(jobCtx, cancel, consumer, d, h)
 	}()
-	rep, outcome := w.handle(jobCtx, d)
-	cancel()
-	<-hbDone
+	go func() {
+		defer bg.Done()
+		w.watchCancel(jobCtx, cancel, d)
+	}()
+	rep, outcome := w.handle(jobCtx, d, h)
+	cancel(nil)
+	bg.Wait()
 
 	if outcome == outAbandoned {
 		w.m.jobs.WithLabelValues(outAbandoned).Inc()
@@ -411,9 +489,9 @@ func (w *Worker) process(ctx context.Context, consumer string, d *queue.Delivery
 	w.m.jobs.WithLabelValues(outcome).Inc()
 }
 
-// heartbeat keeps the entry ours; if another worker took it, the job is
-// cancelled and nothing more is sent for it.
-func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, consumer string, d *queue.Delivery) {
+// heartbeat keeps the entry ours and the held slot alive; if another worker
+// took the entry, the job is cancelled (errLost) and nothing more is sent for it.
+func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelCauseFunc, consumer string, d *queue.Delivery, h *held) {
 	t := time.NewTicker(w.o.HeartbeatInterval)
 	defer t.Stop()
 	for {
@@ -421,6 +499,17 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, consu
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if name, token := h.get(); token != "" {
+				ok, err := w.slots.Renew(ctx, name, token)
+				switch {
+				case err != nil:
+					if ctx.Err() == nil {
+						w.log.Warn("slot renew failed", "request_id", d.Job.ID, "backend", name, "error", err)
+					}
+				case !ok && ctx.Err() == nil:
+					w.log.Warn("slot lease lost", "request_id", d.Job.ID, "backend", name)
+				}
+			}
 			owned, err := w.q.Heartbeat(ctx, consumer, d)
 			if err != nil {
 				if ctx.Err() == nil {
@@ -430,11 +519,47 @@ func (w *Worker) heartbeat(ctx context.Context, cancel context.CancelFunc, consu
 			}
 			if !owned {
 				w.log.Warn("job taken over by another worker", "request_id", d.Job.ID)
-				cancel()
+				cancel(errLost)
 				return
 			}
 		}
 	}
+}
+
+// watchCancel polls the cancel key and cancels the job (errCancelled) once the
+// client has left (ADR-038).
+func (w *Worker) watchCancel(ctx context.Context, cancel context.CancelCauseFunc, d *queue.Delivery) {
+	t := time.NewTicker(w.o.CancelPollInterval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c, err := reply.Cancelled(ctx, w.o.Redis, w.o.Prefix, d.Job.ID)
+			if err != nil {
+				if ctx.Err() == nil {
+					w.log.Warn("cancel check failed", "request_id", d.Job.ID, "error", err)
+				}
+				continue
+			}
+			if c {
+				cancel(errCancelled)
+				return
+			}
+		}
+	}
+}
+
+// stopped is the result for a job whose context ended: cancelled by the client
+// (counted under phase, finished with Done) or abandoned (shutdown / lost
+// ownership: left pending).
+func (w *Worker) stopped(ctx context.Context, phase string) (*reply.Reply, string) {
+	if errors.Is(context.Cause(ctx), errCancelled) {
+		w.m.cancelled.WithLabelValues(phase).Inc()
+		return nil, outCancelled
+	}
+	return nil, outAbandoned
 }
 
 func failReply(d *queue.Delivery, status int, errType, msg, backendName string, attempts int) *reply.Reply {
@@ -442,12 +567,44 @@ func failReply(d *queue.Delivery, status int, errType, msg, backendName string, 
 	return &reply.Reply{ID: d.Job.ID, Status: status, Body: body, Backend: backendName, Attempts: attempts}
 }
 
+// abortChunk is the error JSON an abort message carries (ADR-052).
+func abortChunk(msg string) string {
+	b, _ := json.Marshal(openai.ErrorBody{Error: openai.ErrorDetail{Message: msg, Type: "upstream_error", Code: "stream_interrupted"}}) //nolint:errcheck // fixed shape
+	return string(b)
+}
+
 // handle runs §3.2 steps 4–5 and returns the reply to push (nil for none) and
-// the outcome label.
-func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, string) {
+// the outcome label. Stream messages are pushed here, chunk by chunk.
+func (w *Worker) handle(ctx context.Context, d *queue.Delivery, h *held) (*reply.Reply, string) {
 	job := d.Job
 	if job.EnqueuedMS > 0 {
 		w.m.queueWait.Observe(float64(w.now().UnixMilli()-job.EnqueuedMS) / 1000)
+	}
+	// The client may have left while the job waited in the queue.
+	if c, err := reply.Cancelled(ctx, w.o.Redis, w.o.Prefix, job.ID); err != nil {
+		w.log.Warn("cancel check failed", "request_id", job.ID, "error", err)
+	} else if c {
+		w.m.cancelled.WithLabelValues(phaseQueued).Inc()
+		return nil, outCancelled
+	}
+	// A reclaimed stream that had already started cannot be resumed (ADR-041).
+	if job.Stream && d.Deliveries > 1 {
+		started, err := reply.StreamStarted(ctx, w.o.Redis, w.o.Prefix, job.ID)
+		if err != nil {
+			if ctx.Err() == nil {
+				w.log.Warn("stream marker check failed", "request_id", job.ID, "error", err)
+			}
+			return nil, outAbandoned // leave it pending; the next delivery asks again
+		}
+		if started {
+			ab := reply.Reply{ID: job.ID, Kind: reply.KindAbort, Seq: 1, Epoch: d.Deliveries,
+				Chunk: abortChunk("the worker streaming this response died")}
+			if err := w.pushStream(ctx, job.ReplyTo, ab); err != nil {
+				w.log.Error("abort push failed", "request_id", job.ID, "error", err)
+				return nil, outAbandoned
+			}
+			return nil, outStreamBroken
+		}
 	}
 	if d.Deliveries > w.o.MaxDeliveries {
 		return failReply(d, 502, "upstream_unavailable", "request could not be processed", "", 0), outPoisoned
@@ -459,7 +616,7 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, s
 	var bo backoff
 	for {
 		if ctx.Err() != nil {
-			return nil, outAbandoned
+			return w.stopped(ctx, phaseWaiting)
 		}
 		remaining := deadline.Sub(w.now())
 		if remaining <= 0 {
@@ -471,7 +628,7 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, s
 		closed, err := w.closedCandidates(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, outAbandoned
+				return w.stopped(ctx, phaseWaiting)
 			}
 			w.log.Warn("breaker check failed", "request_id", job.ID, "error", err)
 			sleep(ctx, bo.next())
@@ -492,7 +649,7 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, s
 		}
 		name, token, ok, err := w.slots.Acquire(ctx, avail)
 		if err != nil && ctx.Err() != nil {
-			return nil, outAbandoned
+			return w.stopped(ctx, phaseWaiting)
 		}
 		if err != nil {
 			w.log.Warn("slot acquire failed", "request_id", job.ID, "error", err)
@@ -502,23 +659,41 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, s
 			sleep(ctx, min(bo.next(), remaining))
 			continue
 		}
+		h.set(name, token)
 		bo.reset()
 		if prev != "" {
 			w.m.fallbacks.WithLabelValues(prev, name).Inc()
 		}
 		timeout := min(w.o.AttemptTimeout, remaining)
-		actx, acancel := context.WithTimeout(ctx, timeout)
 		start := w.now()
-		status, body, cerr := w.o.Client.Chat(actx, w.byName[name], job.Body)
-		acancel()
-		w.m.backendDur.WithLabelValues(name).Observe(w.now().Sub(start).Seconds())
+		var (
+			status int
+			body   []byte
+			cerr   error
+		)
+		if job.Stream {
+			var sr streamResult
+			sr, status, body, cerr = w.runStream(ctx, d, name, timeout, attempts+1)
+			if sr.done {
+				w.backendDur(name, start)
+				h.set("", "")
+				w.release(ctx, name, token)
+				return nil, sr.outcome
+			}
+		} else {
+			actx, acancel := context.WithTimeout(ctx, timeout)
+			status, body, cerr = w.o.Client.Chat(actx, w.byName[name], job.Body)
+			acancel()
+		}
+		w.backendDur(name, start)
+		h.set("", "")
 		w.release(ctx, name, token)
 		attempts++
 		tried[name] = true
 		prev = name
 
 		if ctx.Err() != nil {
-			return nil, outAbandoned
+			return w.stopped(ctx, phaseWaiting)
 		}
 		if errors.Is(cerr, backend.ErrBadBody) {
 			return failReply(d, 400, "invalid_request_error", "request body is not a JSON object", "", attempts), outClientError
@@ -542,6 +717,139 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery) (*reply.Reply, s
 			}
 		}
 	}
+}
+
+func (w *Worker) backendDur(name string, start time.Time) {
+	w.m.backendDur.WithLabelValues(name).Observe(w.now().Sub(start).Seconds())
+}
+
+// streamResult says whether runStream carried a stream past its first chunk
+// (done: the outcome is final, the breaker and all stream messages are
+// handled) or the attempt failed before that and the caller classifies it.
+type streamResult struct {
+	done    bool
+	outcome string
+}
+
+// pushStream pushes one stream message and counts it.
+func (w *Worker) pushStream(ctx context.Context, pod string, r reply.Reply) error {
+	w.m.pushes.Inc()
+	return reply.PushChunk(ctx, w.o.Redis, w.o.Prefix, pod, r, w.o.ReplyTTL)
+}
+
+// runStream calls the backend with streaming and relays chunks. Until the first
+// chunk it behaves like a Chat attempt (timeout = firstTimeout, failure is
+// returned for the fallback loop). After it there is no fallback (ADR-046):
+// the stream ends with end or abort, limited by STREAM_IDLE_TIMEOUT and
+// STREAM_MAX_DURATION, not by the job deadline (ADR-042).
+func (w *Worker) runStream(ctx context.Context, d *queue.Delivery, name string, firstTimeout time.Duration, attempt int) (sr streamResult, status int, body []byte, err error) {
+	job := d.Job
+	rctx, rcancel := context.WithCancelCause(ctx)
+	defer rcancel(nil)
+	first := time.AfterFunc(firstTimeout, func() { rcancel(errFirstTimeout) })
+	defer first.Stop()
+	maxT := time.AfterFunc(w.o.StreamMaxDuration, func() { rcancel(errMaxDuration) })
+	defer maxT.Stop()
+	start := w.now()
+
+	st, status, body, cerr := w.o.Client.ChatStream(rctx, w.byName[name], job.Body)
+	if cerr != nil || st == nil {
+		return streamResult{}, status, body, w.preChunkErr(rctx, cerr)
+	}
+	defer st.Close() //nolint:errcheck // read-only body
+	data, nerr := st.Next()
+	if nerr != nil {
+		if errors.Is(nerr, io.EOF) { // [DONE] with no chunk at all: not a usable answer
+			nerr = backend.ErrStreamBroken
+		}
+		return streamResult{}, 0, nil, w.preChunkErr(rctx, nerr)
+	}
+	first.Stop()
+	w.m.ttft.WithLabelValues(name).Observe(w.now().Sub(start).Seconds())
+	idle := time.AfterFunc(w.o.StreamIdleTimeout, func() { rcancel(errIdle) })
+	defer idle.Stop()
+
+	// From here on the stream is ours: every exit below is final.
+	var seq int64
+	r := reply.Reply{ID: job.ID, Status: 200, Kind: reply.KindChunk, Epoch: d.Deliveries, Backend: name, Attempts: attempt}
+	for {
+		r.Seq, r.Chunk = seq, data
+		if perr := w.pushStream(ctx, job.ReplyTo, r); perr != nil {
+			if ctx.Err() == nil {
+				w.log.Error("chunk push failed, stream stopped", "request_id", job.ID, "error", perr)
+			}
+			// Leave the job pending: a reclaim finds the marker and aborts (rule 3).
+			return streamResult{done: true, outcome: w.stoppedOr(ctx, phaseStreaming, outAbandoned)}, 0, nil, nil
+		}
+		w.m.chunks.WithLabelValues(name).Inc()
+		seq++
+		r.Backend, r.Attempts = "", 0 // only Seq 0 carries them
+		idle.Reset(w.o.StreamIdleTimeout)
+
+		data, nerr = st.Next()
+		switch {
+		case nerr == nil:
+			continue
+		case errors.Is(nerr, io.EOF):
+			end := reply.Reply{ID: job.ID, Status: 200, Kind: reply.KindEnd, Seq: seq, Epoch: d.Deliveries}
+			fin, fc := w.bg(ctx)
+			perr := w.pushStream(fin, job.ReplyTo, end)
+			fc()
+			if perr != nil {
+				w.log.Error("end push failed", "request_id", job.ID, "error", perr)
+				return streamResult{done: true, outcome: outAbandoned}, 0, nil, nil
+			}
+			w.m.backendReqs.WithLabelValues(name, backend.OK.String()).Inc()
+			w.success(ctx, name)
+			return streamResult{done: true, outcome: outOK}, 0, nil, nil
+		}
+		// The stream broke. Why decides what is told and who is blamed.
+		if ctx.Err() != nil {
+			_, out := w.stopped(ctx, phaseStreaming)
+			return streamResult{done: true, outcome: out}, 0, nil, nil
+		}
+		outcome, msg, blame := outStreamBroken, "the backend ended the response early", true
+		switch context.Cause(rctx) {
+		case errIdle:
+			outcome, msg, blame = outUpstream, "the backend stopped sending", false
+		case errMaxDuration, errFirstTimeout:
+			outcome, msg, blame = outUpstream, "the response took too long", false
+		}
+		ab := reply.Reply{ID: job.ID, Kind: reply.KindAbort, Seq: seq, Epoch: d.Deliveries, Chunk: abortChunk(msg)}
+		fin, fc := w.bg(ctx)
+		perr := w.pushStream(fin, job.ReplyTo, ab)
+		fc()
+		if blame {
+			w.m.backendReqs.WithLabelValues(name, backend.Error.String()).Inc()
+			w.fail(ctx, name)
+		} else {
+			w.m.backendReqs.WithLabelValues(name, backend.Timeout.String()).Inc()
+		}
+		if perr != nil {
+			w.log.Error("abort push failed", "request_id", job.ID, "error", perr)
+			return streamResult{done: true, outcome: outAbandoned}, 0, nil, nil
+		}
+		return streamResult{done: true, outcome: outcome}, 0, nil, nil
+	}
+}
+
+// stoppedOr returns the cancelled outcome if the client left, else def.
+func (w *Worker) stoppedOr(ctx context.Context, phase, def string) string {
+	if ctx.Err() != nil {
+		_, out := w.stopped(ctx, phase)
+		return out
+	}
+	return def
+}
+
+// preChunkErr turns a failure before the first chunk into an error Classify
+// understands: our own first-chunk (or max) timer becomes a deadline error.
+func (w *Worker) preChunkErr(rctx context.Context, err error) error {
+	switch context.Cause(rctx) {
+	case errFirstTimeout, errMaxDuration:
+		return fmt.Errorf("stream attempt: %w", context.DeadlineExceeded)
+	}
+	return err
 }
 
 // bg gives Redis bookkeeping a context that survives the job context ending.

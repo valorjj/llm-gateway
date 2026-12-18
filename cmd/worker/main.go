@@ -58,6 +58,10 @@ func load() (settings, error) {
 	o.ConsumerGCInterval = l.Duration("CONSUMER_GC_INTERVAL", time.Minute)
 	o.ConsumerGCIdle = l.Duration("CONSUMER_GC_IDLE", 10*time.Minute)
 	o.ShutdownTimeout = l.Duration("SHUTDOWN_TIMEOUT", 40*time.Second)
+	o.StreamIdleTimeout = l.Duration("STREAM_IDLE_TIMEOUT", 10*time.Second)
+	o.StreamMaxDuration = l.Duration("STREAM_MAX_DURATION", 35*time.Second)
+	o.SlotLease = l.Duration("SLOT_LEASE", 15*time.Second)
+	o.CancelPollInterval = l.Duration("CANCEL_POLL_INTERVAL", time.Second)
 	if o.PodName == "" {
 		l.Errorf("POD_NAME: empty and hostname unavailable")
 	}

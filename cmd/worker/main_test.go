@@ -23,12 +23,24 @@ func TestLoad(t *testing.T) {
 		{"claim idle exactly 3x", map[string]string{
 			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends,
 			"HEARTBEAT_INTERVAL": "5s", "CLAIM_MIN_IDLE": "15s"}, ""},
+		{"slot lease below 2x heartbeat", map[string]string{
+			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends,
+			"HEARTBEAT_INTERVAL": "5s", "SLOT_LEASE": "9s"}, "SLOT_LEASE"},
+		{"stream max too long for shutdown", map[string]string{
+			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends,
+			"STREAM_MAX_DURATION": "36s", "SHUTDOWN_TIMEOUT": "40s"}, "STREAM_MAX_DURATION"},
+		{"idle not below max", map[string]string{
+			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends,
+			"STREAM_IDLE_TIMEOUT": "35s", "STREAM_MAX_DURATION": "35s"}, "STREAM_IDLE_TIMEOUT"},
+		{"zero cancel poll", map[string]string{
+			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "CANCEL_POLL_INTERVAL": "0s"}, "CANCEL_POLL_INTERVAL"},
 		{"bad duration", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "ATTEMPT_TIMEOUT": "soon"}, "ATTEMPT_TIMEOUT"},
 		{"zero concurrency", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, k := range []string{"REDIS_ADDR", "BACKENDS", "HEARTBEAT_INTERVAL", "CLAIM_MIN_IDLE", "ATTEMPT_TIMEOUT", "WORKER_CONCURRENCY", "POD_NAME"} {
+			for _, k := range []string{"REDIS_ADDR", "BACKENDS", "HEARTBEAT_INTERVAL", "CLAIM_MIN_IDLE", "ATTEMPT_TIMEOUT", "WORKER_CONCURRENCY", "POD_NAME",
+				"SLOT_LEASE", "STREAM_MAX_DURATION", "STREAM_IDLE_TIMEOUT", "SHUTDOWN_TIMEOUT", "CANCEL_POLL_INTERVAL"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

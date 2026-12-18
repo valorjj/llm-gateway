@@ -136,7 +136,8 @@ func (e *env) opts(mut func(*Options)) Options {
 		Concurrency: 4, AttemptTimeout: 2 * time.Second, MaxAttempts: 3,
 		BreakerFailures: 5, BreakerOpen: 10 * time.Second, BreakerWindow: time.Minute,
 		HeartbeatInterval: 50 * time.Millisecond, ClaimMinIdle: 300 * time.Millisecond,
-		MaxDeliveries: 3, ReplyTTL: time.Minute, ConsumerGCInterval: time.Minute, ConsumerGCIdle: time.Hour, ShutdownTimeout: 2 * time.Second,
+		MaxDeliveries: 3, ReplyTTL: time.Minute, ConsumerGCInterval: time.Minute, ConsumerGCIdle: time.Hour, ShutdownTimeout: 10 * time.Second,
+		StreamIdleTimeout: time.Second, StreamMaxDuration: 3 * time.Second, SlotLease: 2 * time.Second, CancelPollInterval: 50 * time.Millisecond,
 		Registerer: prometheus.NewRegistry(),
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
@@ -515,7 +516,7 @@ func TestPoisonedJobGets502(t *testing.T) {
 func TestGracefulShutdownWaitsForInflight(t *testing.T) {
 	e := newEnv(t, 4, ab(200, 200)...)
 	e.fakes["A"].holdFirst(1)
-	o := e.opts(func(o *Options) { o.ShutdownTimeout = 5 * time.Second })
+	o := e.opts(func(o *Options) { o.ShutdownTimeout = 10 * time.Second })
 	w, err := New(o)
 	if err != nil {
 		t.Fatal(err)
@@ -561,6 +562,23 @@ func TestOptionsValidate(t *testing.T) {
 	o := e.opts(func(o *Options) { o.ClaimMinIdle = 100 * time.Millisecond; o.HeartbeatInterval = 50 * time.Millisecond })
 	if _, err := New(o); err == nil || !strings.Contains(err.Error(), "CLAIM_MIN_IDLE") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestOptionsValidateStream(t *testing.T) {
+	e := newEnv(t, 4, ab(200, 200)...)
+	for name, tc := range map[string]struct {
+		mut  func(*Options)
+		want string
+	}{
+		"lease < 2 x heartbeat": {func(o *Options) { o.SlotLease = o.HeartbeatInterval }, "SLOT_LEASE"},
+		"max + 5s > shutdown":   {func(o *Options) { o.StreamMaxDuration = 6 * time.Second }, "STREAM_MAX_DURATION"},
+		"idle >= max":           {func(o *Options) { o.StreamIdleTimeout = o.StreamMaxDuration }, "STREAM_IDLE_TIMEOUT"},
+		"cancel poll zero":      {func(o *Options) { o.CancelPollInterval = 0 }, "CANCEL_POLL_INTERVAL"},
+	} {
+		if _, err := New(e.opts(tc.mut)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: err = %v", name, err)
+		}
 	}
 }
 
