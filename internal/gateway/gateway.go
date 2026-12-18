@@ -210,6 +210,12 @@ func (g *Gateway) serveChat(w *statusWriter, r *http.Request, start time.Time) {
 		}
 		return
 	}
+	// TODO(T19): remove once the gateway streams (plan.md T19). openai.Validate
+	// accepts stream=true since T17; until then the gateway keeps rejecting it.
+	if req.Stream {
+		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "stream=true is not supported yet")
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.RequestTimeout)
 	defer cancel()

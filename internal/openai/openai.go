@@ -152,13 +152,122 @@ func Validate(req *ChatRequest, modelName string) error {
 			return fmt.Errorf("%w: messages[%d].role %q is not one of %v", ErrInvalid, i, m.Role, validRoles)
 		}
 	}
-	if req.Stream {
-		return fmt.Errorf("%w: stream=true is not supported", ErrInvalid)
-	}
 	if req.MaxTokens != nil && *req.MaxTokens <= 0 {
 		return fmt.Errorf("%w: max_tokens must be positive", ErrInvalid)
 	}
 	return nil
+}
+
+// ChatChunk is one streamed chat.completion.chunk event. Usage is set only on
+// the final usage chunk (stream_options.include_usage), whose Choices is empty.
+type ChatChunk struct {
+	ID      string        `json:"id"`
+	Object  string        `json:"object"`
+	Created int64         `json:"created"`
+	Model   string        `json:"model"`
+	Choices []ChunkChoice `json:"choices"`
+	Usage   *Usage        `json:"usage,omitempty"`
+}
+
+// ChunkChoice is one alternative of a ChatChunk. FinishReason is null until
+// the last content chunk.
+type ChunkChoice struct {
+	Index        int        `json:"index"`
+	Delta        ChunkDelta `json:"delta"`
+	FinishReason *string    `json:"finish_reason"`
+}
+
+// ChunkDelta carries the incremental message: the role chunk has only Role,
+// content chunks only Content, the finish chunk neither.
+type ChunkDelta struct {
+	Role    string `json:"role,omitempty"`
+	Content string `json:"content,omitempty"`
+}
+
+// RewriteModel replaces the value of the top-level "model" key of a JSON
+// object with model, leaving every other byte untouched (a "model" string
+// nested deeper is not changed). It scans the bytes without building maps, so
+// it is cheap enough to run on every streamed chunk. A chunk without a
+// top-level string "model" is returned as is; invalid JSON is an error.
+func RewriteModel(data []byte, model string) ([]byte, error) {
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("%w: chunk is not valid JSON", ErrInvalid)
+	}
+	i := skipSpace(data, 0)
+	if i >= len(data) || data[i] != '{' {
+		return data, nil
+	}
+	i = skipSpace(data, i+1)
+	for i < len(data) && data[i] == '"' { // input is valid JSON, so structure is trusted
+		keyEnd := skipString(data, i)
+		key := data[i:keyEnd]
+		i = skipSpace(data, keyEnd)      // at ':'
+		valStart := skipSpace(data, i+1) // value
+		valEnd := skipValue(data, valStart)
+		if string(key) == `"model"` && data[valStart] == '"' {
+			quoted, err := json.Marshal(model)
+			if err != nil {
+				return nil, fmt.Errorf("encode model: %w", err)
+			}
+			out := make([]byte, 0, len(data)-(valEnd-valStart)+len(quoted))
+			out = append(out, data[:valStart]...)
+			out = append(out, quoted...)
+			return append(out, data[valEnd:]...), nil
+		}
+		i = skipSpace(data, valEnd)
+		if i < len(data) && data[i] == ',' {
+			i = skipSpace(data, i+1)
+		}
+	}
+	return data, nil
+}
+
+func skipSpace(b []byte, i int) int {
+	for i < len(b) && (b[i] == ' ' || b[i] == '\t' || b[i] == '\n' || b[i] == '\r') {
+		i++
+	}
+	return i
+}
+
+// skipString returns the index just past the string literal starting at b[i].
+func skipString(b []byte, i int) int {
+	for i++; i < len(b); i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1
+		}
+	}
+	return len(b)
+}
+
+// skipValue returns the index just past the JSON value starting at b[i].
+func skipValue(b []byte, i int) int {
+	switch b[i] {
+	case '"':
+		return skipString(b, i)
+	case '{', '[':
+		depth := 0
+		for ; i < len(b); i++ {
+			switch b[i] {
+			case '"':
+				i = skipString(b, i) - 1
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1
+				}
+			}
+		}
+		return len(b)
+	}
+	for i < len(b) && b[i] != ',' && b[i] != '}' && b[i] != ' ' && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' {
+		i++
+	}
+	return i
 }
 
 // WriteError writes an OpenAI-style error JSON with the given HTTP status.

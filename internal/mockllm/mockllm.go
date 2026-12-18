@@ -1,6 +1,7 @@
 // Package mockllm is a deterministic stand-in for a vLLM OpenAI-compatible
 // server. Latency, a concurrency limit (429) and a failure rate (500) are
-// configurable, and /admin/fault changes latency and failure rate at runtime.
+// configurable, and /admin/fault changes latency, failure rate and stream
+// faults (cut / stall after N chunks) at runtime. stream=true answers as SSE.
 package mockllm
 
 import (
@@ -92,6 +93,9 @@ type Server struct {
 	rng       *rand.Rand
 	latencyMS int
 	failRate  float64
+
+	streamBreakAfter int // guarded by mu; 0 = off
+	streamStallAfter int // guarded by mu; 0 = off
 
 	inflight atomic.Int64
 	seq      atomic.Int64
@@ -219,6 +223,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	content, finish, promptTokens, completionTokens := reply(&req)
+	if req.Stream {
+		s.stream(w, r, &req, content, finish, promptTokens, completionTokens)
+		return
+	}
 	if err := s.wait(r.Context(), s.Delay(completionTokens)); err != nil {
 		s.requests.WithLabelValues(codeCanceled).Inc() // client went away or ctx ended; nothing to write
 		return
@@ -245,6 +253,123 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+// codeBroken labels streams cut by the stream_break_after fault.
+const codeBroken = "broken"
+
+func wantsUsage(req *openai.ChatRequest) bool {
+	var so struct {
+		IncludeUsage bool `json:"include_usage"`
+	}
+	raw, ok := req.Extra["stream_options"]
+	return ok && json.Unmarshal(raw, &so) == nil && so.IncludeUsage
+}
+
+// stream answers like vLLM's OpenAI server with stream=true: a role chunk
+// after the base latency (this is the TTFT), one content chunk per token at
+// PerTokenMS intervals, a finish chunk, an optional usage chunk and [DONE].
+// Faults: stream_break_after / stream_stall_after count chunks sent, role
+// chunk included. The concurrency slot is held until the stream ends.
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *openai.ChatRequest, content, finish string, promptTokens, completionTokens int) {
+	ctx := r.Context()
+	if err := s.wait(ctx, s.Delay(0)); err != nil {
+		s.requests.WithLabelValues(codeCanceled).Inc()
+		return
+	}
+	s.mu.Lock()
+	breakAfter, stallAfter := s.streamBreakAfter, s.streamStallAfter
+	s.mu.Unlock()
+
+	rc := http.NewResponseController(w)
+	id := fmt.Sprintf("chatcmpl-mock-%d", s.seq.Add(1))
+	created := time.Now().Unix()
+	sent := 0
+	started := false
+	// emit writes one event; it returns false when the client is gone.
+	emit := func(chunk *openai.ChatChunk) bool {
+		b, err := json.Marshal(chunk)
+		if err != nil {
+			return false // cannot happen for these types; treated as a dead stream
+		}
+		if !started {
+			started = true
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.WriteHeader(http.StatusOK)
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return false
+		}
+		return rc.Flush() == nil
+	}
+	chunk := func(d openai.ChunkDelta, fin *string) *openai.ChatChunk {
+		return &openai.ChatChunk{ID: id, Object: "chat.completion.chunk", Created: created, Model: s.model,
+			Choices: []openai.ChunkChoice{{Index: 0, Delta: d, FinishReason: fin}}}
+	}
+	// after runs the fault hooks following a sent chunk; false ends the handler.
+	after := func() bool {
+		sent++
+		if breakAfter > 0 && sent == breakAfter {
+			s.requests.WithLabelValues(codeBroken).Inc()
+			panic(http.ErrAbortHandler) // makes net/http drop the connection without a terminating chunk
+		}
+		if stallAfter > 0 && sent == stallAfter {
+			<-ctx.Done() // hang until the client gives up
+			s.requests.WithLabelValues(codeCanceled).Inc()
+			return false
+		}
+		return true
+	}
+	canceled := func() { s.requests.WithLabelValues(codeCanceled).Inc() }
+
+	if !emit(chunk(openai.ChunkDelta{Role: "assistant"}, nil)) {
+		canceled()
+		return
+	}
+	if !after() {
+		return
+	}
+	for i, word := range strings.Fields(content) {
+		if err := s.wait(ctx, time.Duration(s.perTokenMS)*time.Millisecond); err != nil {
+			canceled()
+			return
+		}
+		if i > 0 {
+			word = " " + word
+		}
+		if !emit(chunk(openai.ChunkDelta{Content: word}, nil)) {
+			canceled()
+			return
+		}
+		if !after() {
+			return
+		}
+	}
+	if !emit(chunk(openai.ChunkDelta{}, &finish)) {
+		canceled()
+		return
+	}
+	if !after() {
+		return
+	}
+	if wantsUsage(req) {
+		u := &openai.ChatChunk{ID: id, Object: "chat.completion.chunk", Created: created, Model: s.model,
+			Choices: []openai.ChunkChoice{}, Usage: &openai.Usage{
+				PromptTokens: promptTokens, CompletionTokens: completionTokens, TotalTokens: promptTokens + completionTokens}}
+		if !emit(u) {
+			canceled()
+			return
+		}
+		if !after() {
+			return
+		}
+	}
+	if _, err := fmt.Fprint(w, "data: [DONE]\n\n"); err != nil || rc.Flush() != nil {
+		canceled()
+		return
+	}
+	s.count(http.StatusOK)
+}
+
 // reply builds the deterministic answer from the last user message and the
 // token counts (whitespace-separated words as an approximation).
 func reply(req *openai.ChatRequest) (content, finish string, promptTokens, completionTokens int) {
@@ -269,6 +394,12 @@ func reply(req *openai.ChatRequest) (content, finish string, promptTokens, compl
 type faultRequest struct {
 	FailRate  *float64 `json:"fail_rate"`
 	LatencyMS *int     `json:"latency_ms"`
+
+	// StreamBreakAfter drops the connection after the N-th chunk of a stream;
+	// StreamStallAfter stops sending after the N-th chunk until the client
+	// disconnects. 0 turns the fault off. Both apply to streams only.
+	StreamBreakAfter *int `json:"stream_break_after"`
+	StreamStallAfter *int `json:"stream_stall_after"`
 }
 
 func (s *Server) fault(w http.ResponseWriter, r *http.Request) {
@@ -287,16 +418,26 @@ func (s *Server) fault(w http.ResponseWriter, r *http.Request) {
 		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "latency_ms must be >= 0")
 		return
 	}
+	if (f.StreamBreakAfter != nil && *f.StreamBreakAfter < 0) || (f.StreamStallAfter != nil && *f.StreamStallAfter < 0) {
+		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "stream_break_after and stream_stall_after must be >= 0")
+		return
+	}
 	s.mu.Lock()
+	if f.StreamBreakAfter != nil {
+		s.streamBreakAfter = *f.StreamBreakAfter
+	}
+	if f.StreamStallAfter != nil {
+		s.streamStallAfter = *f.StreamStallAfter
+	}
 	if f.FailRate != nil {
 		s.failRate = *f.FailRate
 	}
 	if f.LatencyMS != nil {
 		s.latencyMS = *f.LatencyMS
 	}
-	fr, lat := s.failRate, s.latencyMS
+	fr, lat, sb, ss := s.failRate, s.latencyMS, s.streamBreakAfter, s.streamStallAfter
 	s.mu.Unlock()
-	cur := faultRequest{FailRate: &fr, LatencyMS: &lat}
+	cur := faultRequest{FailRate: &fr, LatencyMS: &lat, StreamBreakAfter: &sb, StreamStallAfter: &ss}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(cur)
 }

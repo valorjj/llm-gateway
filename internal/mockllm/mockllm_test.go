@@ -108,14 +108,13 @@ func TestRequestErrors(t *testing.T) {
 	}{
 		"bad json":      {`{`, 400},
 		"empty msgs":    {`{"model":"mock-model","messages":[]}`, 400},
-		"stream":        {`{"model":"mock-model","stream":true,"messages":[{"role":"user","content":"x"}]}`, 400},
 		"unknown model": {`{"model":"nope","messages":[{"role":"user","content":"x"}]}`, 404},
 	} {
 		if rec := post(s.Handler(), tc.body); rec.Code != tc.code {
 			t.Errorf("%s: code %d want %d", name, rec.Code, tc.code)
 		}
 	}
-	if counter(t, reg, "400") != 3 || counter(t, reg, "404") != 1 {
+	if counter(t, reg, "400") != 2 || counter(t, reg, "404") != 1 {
 		t.Fatal("error metrics mismatch")
 	}
 }
