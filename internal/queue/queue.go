@@ -25,8 +25,15 @@ const (
 	maxLen    = 10000 // safety net: XADD MAXLEN ~
 )
 
+// JobVersion is the job format this build understands. Jobs carry "v" (absent
+// means 1); a worker leaves jobs with a higher version alone (ADR-049).
+const JobVersion = 2
+
 // Job is one queued request.
 type Job struct {
+	Version int  // job format version; 1 when the entry has no "v" field
+	Stream  bool // the client asked for SSE streaming
+
 	ID         string
 	ReplyTo    string
 	DeadlineMS int64
@@ -74,6 +81,14 @@ func (q *Queue) EnsureGroup(ctx context.Context) error {
 
 // Enqueue appends a job.
 func (q *Queue) Enqueue(ctx context.Context, j Job) error {
+	v := j.Version
+	if v == 0 {
+		v = JobVersion
+	}
+	stream := "0"
+	if j.Stream {
+		stream = "1"
+	}
 	err := q.rdb.XAdd(ctx, &redis.XAddArgs{
 		Stream: q.stream,
 		MaxLen: maxLen,
@@ -84,6 +99,8 @@ func (q *Queue) Enqueue(ctx context.Context, j Job) error {
 			"deadline_ms": j.DeadlineMS,
 			"enqueued_ms": j.EnqueuedMS,
 			"body":        j.Body,
+			"v":           v,
+			"stream":      stream,
 		},
 	}).Err()
 	if err != nil {
@@ -105,6 +122,13 @@ func decode(m redis.XMessage) (Job, error) {
 	j.ID = str("id")
 	j.ReplyTo = str("reply_to")
 	j.Body = []byte(str("body"))
+	j.Stream = str("stream") == "1"
+	// A missing or unparsable "v" means the original format. A higher version
+	// is returned as is: the worker decides what to do with it (ADR-049).
+	j.Version = 1
+	if n, perr := strconv.Atoi(str("v")); perr == nil && n >= 1 {
+		j.Version = n
+	}
 	if j.DeadlineMS, err = num("deadline_ms"); err != nil {
 		return Job{}, fmt.Errorf("queue: bad deadline_ms in %s: %w", m.ID, err)
 	}

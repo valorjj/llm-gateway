@@ -22,7 +22,11 @@ var acquireSrc string
 //go:embed has_capacity.lua
 var hasCapacitySrc string
 
+//go:embed renew.lua
+var renewSrc string
+
 var (
+	renewScript       = redis.NewScript(renewSrc)
 	acquireScript     = redis.NewScript(acquireSrc)
 	hasCapacityScript = redis.NewScript(hasCapacitySrc)
 )
@@ -93,6 +97,18 @@ func (s *Slots) Acquire(ctx context.Context, cands []Candidate) (name, token str
 		return "", "", false, nil
 	}
 	return cands[idx-1].Name, token, true, nil
+}
+
+// Renew extends a held slot to now + lease (Redis time). It returns false when
+// the token is no longer held (released or expired), in which case nothing is
+// written: an expired slot is never revived, since another Acquire may already
+// have counted the room as free.
+func (s *Slots) Renew(ctx context.Context, name, token string) (bool, error) {
+	n, err := renewScript.Run(ctx, s.rdb, []string{s.key(name)}, s.lease.Milliseconds(), token).Int()
+	if err != nil {
+		return false, fmt.Errorf("slots renew: %w", err)
+	}
+	return n == 1, nil
 }
 
 // Release gives a slot back. Releasing an expired or unknown token is not an error.

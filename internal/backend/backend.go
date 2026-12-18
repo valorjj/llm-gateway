@@ -7,6 +7,7 @@
 package backend
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -192,31 +193,13 @@ func NewClient(hc *http.Client) *Client {
 // with b.Model. Other fields pass through untouched. The response body is
 // returned as is.
 func (c *Client) Chat(ctx context.Context, b Backend, body []byte) (int, []byte, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-		return 0, nil, ErrBadBody
-	}
-	m, err := json.Marshal(b.Model)
+	req, err := newChatRequest(ctx, b, body)
 	if err != nil {
-		return 0, nil, fmt.Errorf("backend %s: model: %w", b.Name, err)
+		return 0, nil, err
 	}
-	obj["model"] = m
-	out, err := json.Marshal(obj)
-	if err != nil {
-		return 0, nil, fmt.Errorf("backend %s: encode: %w", b.Name, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.URL+"/v1/chat/completions", bytes.NewReader(out))
-	if err != nil {
-		return 0, nil, &requestError{backend: b.Name, cause: errors.New("bad request")}
-	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		var ue *url.Error
-		if errors.As(err, &ue) {
-			err = ue.Err
-		}
-		return 0, nil, &requestError{backend: b.Name, cause: err}
+		return 0, nil, doError(b, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck // read-only body
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
@@ -225,3 +208,124 @@ func (c *Client) Chat(ctx context.Context, b Backend, body []byte) (int, []byte,
 	}
 	return resp.StatusCode, data, nil
 }
+
+// newChatRequest builds the chat completions request with "model" replaced by b.Model.
+func newChatRequest(ctx context.Context, b Backend, body []byte) (*http.Request, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, ErrBadBody
+	}
+	m, err := json.Marshal(b.Model)
+	if err != nil {
+		return nil, fmt.Errorf("backend %s: model: %w", b.Name, err)
+	}
+	obj["model"] = m
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return nil, fmt.Errorf("backend %s: encode: %w", b.Name, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.URL+"/v1/chat/completions", bytes.NewReader(out))
+	if err != nil {
+		return nil, &requestError{backend: b.Name, cause: errors.New("bad request")}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+// doError strips the URL (which names the address) from a transport error.
+func doError(b Backend, err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return &requestError{backend: b.Name, cause: err}
+}
+
+// ErrStreamBroken means the stream ended or failed before its [DONE] line.
+var ErrStreamBroken = errors.New("backend: stream ended without [DONE]")
+
+// ErrLineTooLong means one SSE line exceeded maxStreamLine.
+var ErrLineTooLong = errors.New("backend: stream line too long")
+
+// maxStreamLine bounds one SSE line.
+const maxStreamLine = 1 << 20
+
+// streamError hides the transport error text like requestError and matches
+// ErrStreamBroken as well as the cause (so context errors stay detectable).
+type streamError struct {
+	backend string
+	cause   error
+}
+
+func (e *streamError) Error() string   { return "backend " + e.backend + ": stream broken" }
+func (e *streamError) Unwrap() []error { return []error{ErrStreamBroken, e.cause} }
+
+// Stream reads the SSE body of a streamed chat completion.
+type Stream struct {
+	name string
+	body io.ReadCloser
+	sc   *bufio.Scanner
+	err  error // sticky terminal result
+}
+
+// ChatStream posts body like Chat (same model replacement) and returns the
+// response as a stream. A non-2xx status is read in full like Chat does and
+// returned as errBody with a nil *Stream. For 2xx the caller must Close the stream.
+func (c *Client) ChatStream(ctx context.Context, b Backend, body []byte) (st *Stream, status int, errBody []byte, err error) {
+	req, err := newChatRequest(ctx, b, body)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, 0, nil, doError(b, err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		defer resp.Body.Close() //nolint:errcheck // read-only body
+		data, rerr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		if rerr != nil {
+			return nil, 0, nil, &requestError{backend: b.Name, cause: rerr}
+		}
+		return nil, resp.StatusCode, data, nil
+	}
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), maxStreamLine)
+	return &Stream{name: b.Name, body: resp.Body, sc: sc}, resp.StatusCode, nil, nil
+}
+
+// Next returns the content of the next SSE "data:" line. Empty lines, ":"
+// comments and other fields are skipped. "[DONE]" gives io.EOF; a stream that
+// ends or fails without it gives an error matching ErrStreamBroken (a read
+// failure also matches its cause, e.g. context.Canceled). After an error every
+// call returns the same error.
+func (s *Stream) Next() (string, error) {
+	if s.err != nil {
+		return "", s.err
+	}
+	for s.sc.Scan() {
+		line := s.sc.Text()
+		rest, ok := strings.CutPrefix(line, "data:")
+		if !ok {
+			continue // blank separator, ": comment", event:, id:, retry:
+		}
+		rest = strings.TrimPrefix(rest, " ")
+		if rest == "[DONE]" {
+			s.err = io.EOF
+			return "", s.err
+		}
+		return rest, nil
+	}
+	switch err := s.sc.Err(); {
+	case errors.Is(err, bufio.ErrTooLong):
+		s.err = fmt.Errorf("backend %s: %w", s.name, ErrLineTooLong)
+	case err != nil:
+		s.err = &streamError{backend: s.name, cause: err}
+	default:
+		s.err = &streamError{backend: s.name, cause: io.ErrUnexpectedEOF}
+	}
+	return "", s.err
+}
+
+// Close closes the response body.
+func (s *Stream) Close() error { return s.body.Close() }
