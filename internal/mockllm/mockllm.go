@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"math"
 	"math/rand"
 	"net/http"
 	"strconv"
@@ -38,7 +39,19 @@ type Config struct {
 	MaxConcurrency int
 	FailRate       float64
 	Seed           int64
+
+	// QueueMax is how many requests may wait for a free concurrency slot.
+	// 0 (default) keeps the original behaviour: over the limit -> 429 at once.
+	QueueMax int
+	// KVCapacityTokens is the denominator of vllm:kv_cache_usage_perc.
+	// 0 means defaultKVCapacityTokens.
+	KVCapacityTokens int
 }
+
+const (
+	maxQueueMax             = 256
+	defaultKVCapacityTokens = 4096
+)
 
 // Validate reports out-of-range values.
 func (c Config) Validate() error {
@@ -60,6 +73,12 @@ func (c Config) Validate() error {
 	}
 	if c.FailRate < 0 || c.FailRate > 1 {
 		errs = append(errs, errors.New("MOCK_FAIL_RATE: must be within [0, 1]"))
+	}
+	if c.QueueMax < 0 || c.QueueMax > maxQueueMax {
+		errs = append(errs, fmt.Errorf("MOCK_QUEUE_MAX: must be within [0, %d]", maxQueueMax))
+	}
+	if c.KVCapacityTokens < 0 {
+		errs = append(errs, errors.New("MOCK_KV_CAPACITY_TOKENS: must be >= 1"))
 	}
 	return errors.Join(errs...)
 }
@@ -97,8 +116,17 @@ type Server struct {
 	streamBreakAfter int // guarded by mu; 0 = off
 	streamStallAfter int // guarded by mu; 0 = off
 
-	inflight atomic.Int64
+	inflight atomic.Int64 // requests being served (queue mode: guarded by qmu)
 	seq      atomic.Int64
+
+	// Queue mode (queueMax > 0): requests over maxConc wait here in arrival order.
+	queueMax int
+	qmu      sync.Mutex
+	waiters  []chan struct{} // guarded by qmu; a closed channel means "slot handed over"
+	waiting  atomic.Int64
+
+	kvCapacity int64
+	kvTokens   atomic.Int64 // prompt + output tokens of requests being served
 
 	requests *prometheus.CounterVec
 	gauge    prometheus.Gauge
@@ -121,6 +149,8 @@ func New(cfg Config, reg prometheus.Registerer, opts ...Option) (*Server, error)
 		jitterMS:   cfg.JitterMS,
 		perTokenMS: cfg.PerTokenMS,
 		maxConc:    int64(cfg.MaxConcurrency),
+		queueMax:   cfg.QueueMax,
+		kvCapacity: int64(cfg.KVCapacityTokens),
 		wait:       timerWait,
 		rng:        rand.New(rand.NewSource(cfg.Seed)),
 		latencyMS:  cfg.LatencyMS,
@@ -132,10 +162,28 @@ func New(cfg Config, reg prometheus.Registerer, opts ...Option) (*Server, error)
 			Name: "llmgw_mock_inflight", Help: "Chat requests currently being served.",
 		}),
 	}
+	if s.kvCapacity == 0 {
+		s.kvCapacity = defaultKVCapacityTokens
+	}
 	for _, o := range opts {
 		o(s)
 	}
-	for _, c := range []prometheus.Collector{s.requests, s.gauge} {
+	// The three vllm: gauges intentionally break the llmgw_ naming rule: they
+	// reuse the real vLLM names so the collector reads mock and real servers alike.
+	vllmGauges := []prometheus.Collector{
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "vllm:num_requests_running", Help: "Requests being served."},
+			func() float64 { return float64(s.inflight.Load()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "vllm:num_requests_waiting", Help: "Requests waiting in the mock queue."},
+			func() float64 { return float64(s.waiting.Load()) }),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "vllm:kv_cache_usage_perc", Help: "Simulated KV cache usage in [0, 1]."},
+			func() float64 {
+				return math.Min(1, float64(s.kvTokens.Load())/float64(s.kvCapacity))
+			}),
+	}
+	for _, c := range append([]prometheus.Collector{s.requests, s.gauge}, vllmGauges...) {
 		if err := reg.Register(c); err != nil {
 			return nil, fmt.Errorf("register metrics: %w", err)
 		}
@@ -206,16 +254,26 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.inflight.Add(1) > s.maxConc {
-		s.inflight.Add(-1)
-		s.fail(w, http.StatusTooManyRequests, "rate_limit_error", "mock concurrency limit reached")
-		return
+	if s.queueMax == 0 {
+		if s.inflight.Add(1) > s.maxConc {
+			s.inflight.Add(-1)
+			s.fail(w, http.StatusTooManyRequests, "rate_limit_error", "mock concurrency limit reached")
+			return
+		}
+		defer s.inflight.Add(-1)
+	} else {
+		switch s.admit(r.Context()) {
+		case admitFull:
+			s.fail(w, http.StatusTooManyRequests, "rate_limit_error", "mock concurrency limit reached")
+			return
+		case admitCanceled:
+			s.requests.WithLabelValues(codeCanceled).Inc() // left the queue before being served
+			return
+		}
+		defer s.release()
 	}
 	s.gauge.Inc()
-	defer func() {
-		s.inflight.Add(-1)
-		s.gauge.Dec()
-	}()
+	defer s.gauge.Dec()
 
 	if s.shouldFail() {
 		s.fail(w, http.StatusInternalServerError, "server_error", "injected failure")
@@ -223,13 +281,28 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	content, finish, promptTokens, completionTokens := reply(&req)
+	kv := &kvUse{s: s}
+	kv.add(promptTokens)
+	defer kv.done()
 	if req.Stream {
-		s.stream(w, r, &req, content, finish, promptTokens, completionTokens)
+		s.stream(w, r, &req, content, finish, promptTokens, completionTokens, kv)
 		return
 	}
-	if err := s.wait(r.Context(), s.Delay(completionTokens)); err != nil {
+	// Same total delay as one Delay(completionTokens) wait, but the output
+	// tokens are counted into the KV gauge as the delay progresses.
+	if err := s.wait(r.Context(), s.Delay(0)); err != nil {
 		s.requests.WithLabelValues(codeCanceled).Inc() // client went away or ctx ended; nothing to write
 		return
+	}
+	if s.perTokenMS == 0 {
+		kv.add(completionTokens)
+	}
+	for i := 0; s.perTokenMS > 0 && i < completionTokens; i++ {
+		if err := s.wait(r.Context(), time.Duration(s.perTokenMS)*time.Millisecond); err != nil {
+			s.requests.WithLabelValues(codeCanceled).Inc()
+			return
+		}
+		kv.add(1)
 	}
 
 	resp := openai.ChatResponse{
@@ -253,6 +326,83 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
+type admitResult int
+
+const (
+	admitOK admitResult = iota
+	admitFull
+	admitCanceled
+)
+
+// admit takes a concurrency slot in queue mode: at once when one is free,
+// otherwise after waiting in FIFO order if the queue has room.
+func (s *Server) admit(ctx context.Context) admitResult {
+	s.qmu.Lock()
+	if s.inflight.Load() < s.maxConc && len(s.waiters) == 0 {
+		s.inflight.Add(1)
+		s.qmu.Unlock()
+		return admitOK
+	}
+	if len(s.waiters) >= s.queueMax {
+		s.qmu.Unlock()
+		return admitFull
+	}
+	ch := make(chan struct{})
+	s.waiters = append(s.waiters, ch)
+	s.waiting.Add(1)
+	s.qmu.Unlock()
+
+	select {
+	case <-ch:
+		return admitOK // release handed its slot over (inflight unchanged)
+	case <-ctx.Done():
+	}
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	for i, w := range s.waiters {
+		if w == ch {
+			s.waiters = append(s.waiters[:i], s.waiters[i+1:]...)
+			s.waiting.Add(-1)
+			return admitCanceled
+		}
+	}
+	// The slot was handed over just as ctx ended: give it to the next waiter.
+	s.releaseLocked()
+	return admitCanceled
+}
+
+// release frees a slot in queue mode.
+func (s *Server) release() {
+	s.qmu.Lock()
+	defer s.qmu.Unlock()
+	s.releaseLocked()
+}
+
+func (s *Server) releaseLocked() {
+	if len(s.waiters) > 0 {
+		next := s.waiters[0]
+		s.waiters = s.waiters[1:]
+		s.waiting.Add(-1)
+		close(next) // hand the slot over: inflight stays as it is
+		return
+	}
+	s.inflight.Add(-1)
+}
+
+// kvUse tracks one request's share of the simulated KV cache: prompt tokens at
+// the start, then output tokens as they are produced. done returns all of it.
+type kvUse struct {
+	s *Server
+	n int64
+}
+
+func (k *kvUse) add(tokens int) {
+	k.n += int64(tokens)
+	k.s.kvTokens.Add(int64(tokens))
+}
+
+func (k *kvUse) done() { k.s.kvTokens.Add(-k.n) }
+
 // codeBroken labels streams cut by the stream_break_after fault.
 const codeBroken = "broken"
 
@@ -269,7 +419,7 @@ func wantsUsage(req *openai.ChatRequest) bool {
 // PerTokenMS intervals, a finish chunk, an optional usage chunk and [DONE].
 // Faults: stream_break_after / stream_stall_after count chunks sent, role
 // chunk included. The concurrency slot is held until the stream ends.
-func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *openai.ChatRequest, content, finish string, promptTokens, completionTokens int) {
+func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *openai.ChatRequest, content, finish string, promptTokens, completionTokens int, kv *kvUse) {
 	ctx := r.Context()
 	if err := s.wait(ctx, s.Delay(0)); err != nil {
 		s.requests.WithLabelValues(codeCanceled).Inc()
@@ -340,6 +490,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request, req *openai.Chat
 			canceled()
 			return
 		}
+		kv.add(1)
 		if !after() {
 			return
 		}

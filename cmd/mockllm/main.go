@@ -31,14 +31,19 @@ func load() (settings, error) {
 		listenAddr: l.String("LISTEN_ADDR", ":8000"),
 		logLevel:   l.String("LOG_LEVEL", "info"),
 		mock: mockllm.Config{
-			Model:          l.String("MOCK_MODEL", "mock-model"),
-			LatencyMS:      l.Int("MOCK_LATENCY_MS", 200),
-			JitterMS:       l.Int("MOCK_LATENCY_JITTER_MS", 50),
-			PerTokenMS:     l.Int("MOCK_PER_TOKEN_MS", 5),
-			MaxConcurrency: l.Int("MOCK_MAX_CONCURRENCY", 16),
-			FailRate:       l.Float("MOCK_FAIL_RATE", 0),
-			Seed:           int64(l.Int("MOCK_SEED", 1)),
+			Model:            l.String("MOCK_MODEL", "mock-model"),
+			LatencyMS:        l.Int("MOCK_LATENCY_MS", 200),
+			JitterMS:         l.Int("MOCK_LATENCY_JITTER_MS", 50),
+			PerTokenMS:       l.Int("MOCK_PER_TOKEN_MS", 5),
+			MaxConcurrency:   l.Int("MOCK_MAX_CONCURRENCY", 16),
+			FailRate:         l.Float("MOCK_FAIL_RATE", 0),
+			Seed:             int64(l.Int("MOCK_SEED", 1)),
+			QueueMax:         l.Int("MOCK_QUEUE_MAX", 0),
+			KVCapacityTokens: l.Int("MOCK_KV_CAPACITY_TOKENS", 4096),
 		},
+	}
+	if s.mock.KVCapacityTokens < 1 {
+		l.Errorf("MOCK_KV_CAPACITY_TOKENS: must be >= 1")
 	}
 	if err := s.mock.Validate(); err != nil {
 		l.Errorf("%v", err)
