@@ -1,6 +1,6 @@
 # 아키텍처 (1단계)
 
-> 1단계 범위: 게이트웨이 + 워커 + 모의 백엔드를 OrbStack 내장 k8s 에 배포한다. 오토스케일(KEDA)은 2단계, 진짜 vLLM 연결·자동 배포(Argo CD)는 3단계라 여기서는 **자리만** 표시한다. 근거는 괄호 안 ADR 번호. R1 설계 리뷰(2026-12-16)를 반영했다. 여유 주간에 SSE 스트리밍(ADR-035 ~ 052, T16 ~ T20)을 더했고, 해당 절에 반영했다(§2.0 · §3.6 · §4.1).
+> 1단계 범위: 게이트웨이 + 워커 + 모의 백엔드를 OrbStack 내장 k8s 에 배포한다. 오토스케일(KEDA)은 2단계, 진짜 vLLM 연결·자동 배포(Argo CD)는 3단계라 여기서는 **자리만** 표시한다. 근거는 괄호 안 ADR 번호. R1 설계 리뷰(2026-12-16)를 반영했다. 여유 주간에 SSE 스트리밍(ADR-035 ~ 052, T16 ~ T20)을 더했고, 해당 절에 반영했다(§2.0 · §3.6 · §4.1). 이어서 vLLM 지표 기반 분배(ADR-053 ~ 068, T21 ~ T25)를 더했고 §1 · §5 · §7 · §8 · §9 · §11 · §12 · §14 · §15.8 에 반영했다.
 
 ## 1. 구성요소
 
@@ -14,9 +14,12 @@ flowchart LR
     M1[mock-a 슬롯 16<br/>계층 1]
     M2[mock-b 슬롯 16<br/>계층 2]
     M3[mock-c 슬롯 16<br/>계층 2]
+    COL[collector ×1<br/>백엔드 지표 → Redis]
     G <--> R
     W <--> R
     W --> M1 & M2 & M3
+    COL -.GET /metrics.-> M1 & M2 & M3
+    COL --> R
   end
   W -.3단계.-> V[진짜 vLLM<br/>모델 서버 PC]
 ```
@@ -26,9 +29,10 @@ flowchart LR
 | gateway | `cmd/gateway` | OpenAI 호환 HTTP 입구. 요청 검증 → 수용 제어(대기 한도) → 큐에 넣기 → 자기 파드 응답 List 에서 응답을 받아 돌려준다. `stream: true` 면 조각을 SSE 로 흘려보내고, 응답을 못 받고 나가면 취소 키를 남긴다 | 상태 없음 (진행 중 요청만 메모리) |
 | worker | `cmd/worker` | 백엔드에 여유가 있을 때만 큐에서 작업을 꺼내, 가장 좋은 계층의 슬롯을 얻어 호출한다. 실패하면 다른 백엔드로 폴백, 결과를 응답 List 에 넣는다. 스트림 작업은 조각마다 넣고, 취소 키를 감시한다 | 상태 없음 |
 | mockllm | `cmd/mockllm` | vLLM(OpenAI 호환) 흉내. 지연·동시 한도·실패율을 설정·주입할 수 있고, SSE 스트림으로도 답한다 | 메모리 |
+| collector | `cmd/collector` | 백엔드마다 `/metrics` 를 주기적으로 읽어 대기 수(`vllm:num_requests_waiting` 합) · KV 사용률(`vllm:kv_cache_usage_perc` 최댓값)을 Redis 해시 `llmgw:load:{backend}` 에 쓴다(§5.1). 워커가 `ROUTING_MODE=score` 일 때만 쓰며, 수집기가 없거나 멈춰도 워커는 슬롯 방식으로 돌아간다. 백엔드 URL · 서빙 이름은 로그 · 지표에 남기지 않고 이름만 쓴다 | 상태 없음 (Deployment 1개, `Recreate`) |
 | Redis | 공식 이미지 | 큐·슬롯·회로 차단·응답의 유일한 공유 상태. 영속성 없음 (ADR-010) | — |
 
-세 바이너리는 이미지 하나에 담고 Deployment 의 `command` 로 고른다 (ADR-015).
+네 바이너리는 이미지 하나에 담고 Deployment 의 `command` 로 고른다 (ADR-015).
 
 ### 1.1 용량 관계 (ADR-016)
 
@@ -227,6 +231,18 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 - `SLOT_LEASE`(기본 15s)는 이제 설정이다. 스트림은 `ATTEMPT_TIMEOUT` 보다 길 수 있어 임대를 고정 길이로 두고, 슬롯을 쥔 동안 하트비트(`HEARTBEAT_INTERVAL` 5s)가 `Renew` 로 늘린다. 워커가 죽으면 갱신이 멈춰 `SLOT_LEASE` 뒤에 풀린다. `Renew` 가 거짓이면 워커는 경고 로그만 남기고 계속한다(§14).
 - 백오프 상한 200ms 는 포화 때 슬롯이 풀리고 다시 쓰일 때까지 최대 200ms 의 빈틈을 만든다. 반납 알림(Pub/Sub)은 2단계 숫자를 보고 정한다(`// yagni:`).
 
+### 5.1 같은 계층 안에서 점수로 고르기 (ADR-053 ~ 068, `ROUTING_MODE`)
+
+계층 우선(가장 낮은 계층 번호)은 그대로이고, **같은 계층 안에서 누구를 고를지**만 바뀐다. 기본값은 `ROUTING_MODE=slots`(위 `acquire` 의 빈 슬롯 최대 규칙)이라 지표를 읽지 않는다. `score` 로 켠 워커만 아래 규칙을 쓴다.
+
+- **지표 스냅샷(수집기가 씀, 계약은 `internal/slots/load.go`):** 키 `llmgw:load:{backend}` 해시. 필드 `waiting`(정수 ≥ 0) · `kv`(0 ~ 1) · `used`(쓸 때의 슬롯 임대 수 `ZCARD`) · `at`(Redis `TIME` ms) · `max_age`(ms, 그 백엔드 수집 주기 × 3). 키 TTL = `max_age`. 쓰기는 Lua `store.lua`(`slots.StoreLoad`) 하나로 원자적이다: 그 백엔드 슬롯 키의 만료 임대 정리 → `used = ZCARD` → `HSET` → `PEXPIRE`. 지표를 하나라도 못 얻거나 스크랩이 실패하면 **쓰지 않으므로** 키가 스스로 만료된다.
+- **`acquire.lua` 입출력:** `KEYS[1..N]` 슬롯 키 + `KEYS[N+1..2N]` 같은 순서의 지표 키. `ARGV` = 임대 ms · 토큰 · 모드(0 slots · 1 score) · 가중치 a · b · c · 후보별 (계층, 한도). 반환 `{index, scored}`(index 0 = 없음). Go 에서는 `Pick` 이 `{Name, Token, Scored}` 를 돌려주고 `Acquire` 는 그것을 감싼다.
+- **순서:** ① 만료 임대 정리, `free = limit − ZCARD`. ② `free > 0` 인 후보 중 가장 낮은 계층 T. 없으면 `nil`. ③ 모드가 slots 이거나 T 의 `free > 0` 후보 중 **하나라도 "지표 없음"** 이면 기존 규칙(`free` 최대, 동점은 설정 순서, `scored = 0`). ④ 아니면 점수로 고른다(`scored = 1`). ⑤ 고른 후보에 `ZADD` · `PEXPIRE`.
+- **"지표 없음"(= 대체 조건):** 키 · 필드 없음, 숫자가 아님, NaN/Inf, `waiting` · `used` 음수, `max_age ≤ 0`, `at` 이 미래, `now − at > max_age`(낡음). `kv` 만 범위 밖이면 [0, 1] 로 자른다. `free = 0` 인 후보는 어차피 고르지 않으므로 그 후보의 지표 없음은 판단에서 뺀다. 그래서 수집기가 죽으면 최대 `max_age` 뒤 모든 워커가 자동으로 슬롯 방식이 된다(확인: e2e `TestStoppedCollectorFallsBackToSlots`).
+- **점수:** `score = a·free/limit + b·(1 − q) + c·(1 − kv)`. 가중치 기본 `1,1,1`(`SCORE_WEIGHTS`). `q = min(1, west/limit)`, **추정 대기 `west = waiting + max(0, used_now − used_snap)`** — 스냅샷 이후 이 Redis 에서 새로 나간 만큼을 더해, 같은 스냅샷으로 연달아 고를 때 한 곳으로 쏠리지 않게 보정한다(보낸 만큼 점수가 내려가 번갈아 간다). 최대 점수를 고르되 `score > best + 1e-9` 일 때만 바꿔 동점(실수 오차 포함)은 설정 순서.
+- **어느 쪽으로 골랐는지:** `llmgw_worker_picks_total{backend,by=score|slots}`(§9). 회로 차단 · 시도한 후보 빼기 · 폴백 흐름은 바뀌지 않는다.
+- **언제 의미가 있나:** 슬롯 수가 백엔드의 실제 처리 능력과 다를 때다. 슬롯은 "내가 보낸 진행 중 수"만 알고, 점수는 백엔드가 말하는 대기열(`waiting`)과 KV 압력을 더 본다. 슬롯 한도가 실제 능력을 잘 반영하면(대기열이 안 생기면) 두 방식은 거의 같다(§14).
+
 ## 6. 폴백과 회로 차단 (ADR-009)
 
 - **결과 분류:**
@@ -252,7 +268,9 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 - 응답은 결정적이다: 마지막 user 메시지로 만든 고정 문장, `usage` 토큰 수는 공백 단위 근사, `max_tokens` 를 지킨다.
 - **스트림(`stream: true`):** `Content-Type: text/event-stream`. 기본 지연 + 지터 뒤 role 조각(내용 없음) → 단어(토큰)마다 `MOCK_PER_TOKEN_MS` 간격의 내용 조각 → `finish_reason` 조각 → (`stream_options.include_usage` 면) usage 조각 → `data: [DONE]`. 조각마다 `Flush`. 동시 한도 · `inflight` 는 스트림이 끝날 때까지 쥔다. 클라이언트가 끊으면 바로 멈추고 `code="499"` 로 센다. 내용 조각을 이으면 비스트리밍 응답의 내용과 같다.
 - 지연 = `MOCK_LATENCY_MS` + 균등 지터(`MOCK_LATENCY_JITTER_MS`, `MOCK_SEED` 로 재현) + `MOCK_PER_TOKEN_MS` × 출력 토큰. 요청 ctx 가 끊기면 바로 멈춘다.
-- 동시 처리가 `MOCK_MAX_CONCURRENCY` 를 넘으면 바로 429. 확률 `MOCK_FAIL_RATE` 로 500.
+- 동시 처리가 `MOCK_MAX_CONCURRENCY` 를 넘으면 `MOCK_QUEUE_MAX = 0`(기본)이면 바로 429. 확률 `MOCK_FAIL_RATE` 로 500.
+- **대기열(`MOCK_QUEUE_MAX` 1 ~ 256, ADR-059):** 처리 중 수가 `MOCK_MAX_CONCURRENCY` 이상이면 요청이 FIFO 대기열에 들어가 자리가 나면 처리된다(먼저 온 순서). 대기열도 차면 429(같은 본문). 대기 중 요청 ctx 가 끝나면 대기열에서 빠지고 `code="499"` 로 센다. 대기 시간은 사용자가 보는 지연(TTFT)에 더해진다. `0` 이면 위 기존 경로 그대로다.
+- **vLLM 흉내 지표(ADR-061, 라벨 없음):** `vllm:num_requests_running`(처리 중) · `vllm:num_requests_waiting`(대기 중) · `vllm:kv_cache_usage_perc = min(1, Σ 처리 중 요청의 (프롬프트 토큰 + 지금까지 낸 출력 토큰) / MOCK_KV_CAPACITY_TOKENS)`. 출력 토큰은 스트림 조각 · 비스트림 지연의 진행에 맞춰 늘고(받는 순간 다 잡지 않는다), 요청이 어떻게 끝나든 되돌린다. 토큰 수는 공백 단위 단어 수 근사다. **이 세 이름은 `llmgw_` 규칙의 의도한 예외다** — 진짜 vLLM 과 같은 이름이라 수집기 파서가 모의 서버와 진짜 서버를 구분하지 않고 읽는다. `llmgw_mock_inflight` 는 **처리 중**만 센다(대기 제외).
 - `PUT /admin/fault {"fail_rate":1,"latency_ms":…}` 로 재배포 없이 장애를 주입한다. 준 필드만 바뀌고(부분 갱신), `latency_ms` 는 기본 지연만 바꾼다(지터·토큰당은 그대로). 응답은 현재 값. 모르는 필드·범위 밖 값은 400. 스트림용으로 `stream_break_after`(N 번째 조각 뒤 `panic(http.ErrAbortHandler)` 로 연결을 끊음 · 지표 `code="broken"`) · `stream_stall_after`(N 번째 조각 뒤 클라이언트가 끊을 때까지 멈춤)가 있다(0 = 끔). `fail_rate` 는 첫 조각 전에만 작동한다.
 - 처리 순서: 400/404 검증 → 동시 한도 429 → 실패 확률 500(지연 없이 즉시) → 지연 → 200. 클라이언트가 지연 중 끊으면 아무것도 쓰지 않고 `code="499"` 로 센다. Service 를 클러스터 밖에 열지 않는다. 이미지가 distroless(셸·curl 없음)라 클러스터에서는 `kubectl port-forward` 로 부른다.
 
@@ -281,7 +299,13 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | worker | `CONSUMER_GC_INTERVAL` / `CONSUMER_GC_IDLE` | `1m` / `10m` | 남은 소비자 정리 주기 · 기준(§15.6). 검증: `CONSUMER_GC_IDLE` ≥ 10 × `CLAIM_MIN_IDLE` |
 | worker | `SLOT_LEASE` / `CANCEL_POLL_INTERVAL` | `15s` / `1s` | 슬롯 임대 길이(하트비트가 갱신) / 취소 키 확인 주기. 검증: `SLOT_LEASE` ≥ 2 × `HEARTBEAT_INTERVAL` |
 | worker | `SHUTDOWN_TIMEOUT` | `40s` | 종료 때 진행 중 작업을 기다리는 상한. 넘으면 손을 떼고 회수에 맡긴다. 검증: `STREAM_MAX_DURATION + 5s` ≤ 이 값(0 이면 건너뜀 — 테스트가 죽은 워커를 흉내 낼 때) |
-| mockllm | `LISTEN_ADDR` · `MOCK_MODEL` · `MOCK_LATENCY_MS` · `MOCK_LATENCY_JITTER_MS` · `MOCK_PER_TOKEN_MS` · `MOCK_MAX_CONCURRENCY` · `MOCK_FAIL_RATE` · `MOCK_SEED` | `:8000` · `mock-model` · `200` · `50` · `5` · `16` · `0` · `1` | |
+| worker | `ROUTING_MODE` | `slots` | 같은 계층 안 선택 규칙: `slots`(빈 슬롯 최대) \| `score`(§5.1). 그 밖의 값은 시작 실패 |
+| worker | `SCORE_WEIGHTS` | `1,1,1` | 점수 가중치 a,b,c. 셋 다 유한 · ≥ 0 · 합 > 0, 개수가 3 이 아니면 시작 실패(`slots` 모드에선 쓰이지 않지만 시작 때 검사) |
+| collector | `REDIS_ADDR` · `BACKENDS` | (필수) | 워커와 같은 `BACKENDS`(`url_env` · `model_env` 그대로) |
+| collector | `LISTEN_ADDR` | `:8001` | `/metrics` · `/healthz` |
+| collector | `COLLECT_INTERVAL` | `500ms` | 기본 수집 주기. 백엔드의 `metrics_interval` 이 덮어쓴다. 검증: 주기 ≥ 100ms |
+| collector | `COLLECT_TIMEOUT` | 없음(주기 × 0.8) | 스크랩 하나의 상한. 검증: 타임아웃 < 주기 |
+| mockllm | `LISTEN_ADDR` · `MOCK_MODEL` · `MOCK_LATENCY_MS` · `MOCK_LATENCY_JITTER_MS` · `MOCK_PER_TOKEN_MS` · `MOCK_MAX_CONCURRENCY` · `MOCK_FAIL_RATE` · `MOCK_SEED` · `MOCK_QUEUE_MAX` · `MOCK_KV_CAPACITY_TOKENS` | `:8000` · `mock-model` · `200` · `50` · `5` · `16` · `0` · `1` · `0` · `4096` | `MOCK_QUEUE_MAX` 는 0 ~ 256, `MOCK_KV_CAPACITY_TOKENS` 는 ≥ 1 |
 
 **시간 값의 관계** (서로 어긋나면 시작할 때 오류로 종료):
 
@@ -303,7 +327,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 ]
 ```
 
-- 필드: `name`(필수, 유일, `[a-z0-9-]+`) · `url` 또는 `url_env`(둘 중 정확히 하나) · `model` 또는 `model_env`(둘 중 정확히 하나) · `tier`(≥1) · `max_concurrency`(≥1).
+- 필드: `name`(필수, 유일, `[a-z0-9-]+`) · `url` 또는 `url_env`(둘 중 정확히 하나) · `model` 또는 `model_env`(둘 중 정확히 하나) · `tier`(≥1) · `max_concurrency`(≥1) · `metrics_interval`(선택, 양의 Go duration 문자열, 수집기가 그 백엔드만 이 주기로 읽는다. 워커 · 게이트웨이도 이 필드를 받아들이되 쓰지는 않는다).
 - 백엔드의 `max_concurrency` 는 그 서버의 `MOCK_MAX_CONCURRENCY` 이하로 둔다(같으면 429 가 나지 않는다).
 - 워커는 백엔드로 보낼 때 요청의 `model` 을 그 백엔드의 `model` 로 바꾼다.
 - 진짜 vLLM(`overlays/vllm`)은 `"url_env": "VLLM_URL"` · `"model_env": "VLLM_MODEL"` 로 주소와 서빙 이름을 Secret 에서 온 환경변수로 받는다(ADR-020). 값이 비면 오류에 키 이름만 나오고, 값은 오류 · 로그 어디에도 나오지 않는다. 예: `{"name": "vllm", "url_env": "VLLM_URL", "model_env": "VLLM_MODEL", "tier": 1, "max_concurrency": 2}` (`max_concurrency` 2 는 ADR-018 의 동시 2 상한).
@@ -344,7 +368,12 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_queue_stats_errors_total` | counter (위 읽기 실패 횟수. 실패한 스크랩 다음 스크랩에 보인다) | gateway |
 | `llmgw_worker_inflight` | gauge (처리 중인 작업, 2단계 · R2) | worker |
 | `llmgw_worker_breaker_open{backend}` | gauge (스크랩 때 회로 상태 0/1, 2단계 · R2) | worker |
-| `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge | mockllm |
+| `llmgw_worker_picks_total` | counter · `backend` · `by`(score · slots) — 백엔드를 점수로 골랐는지 슬롯 규칙으로 골랐는지(§5.1) | worker |
+| `llmgw_collector_scrapes_total` | counter · `backend` · `result`(ok · error · missing) | collector |
+| `llmgw_collector_scrape_seconds` | histogram · `backend` (스크랩 + Redis 쓰기) | collector |
+| `llmgw_collector_load` | gauge · `backend` · `metric`(waiting · kv) — 마지막으로 Redis 에 쓴 값 | collector |
+| `llmgw_mock_requests_total` · `llmgw_mock_inflight` | counter · `code`(499 = 클라이언트가 끊음) / gauge(처리 중만) | mockllm |
+| `vllm:num_requests_running` · `vllm:num_requests_waiting` · `vllm:kv_cache_usage_perc` | gauge, 라벨 없음. **`llmgw_` 접두사 규칙의 예외** — 진짜 vLLM 과 같은 이름을 일부러 쓴다(§7) | mockllm (진짜 vLLM 도 같은 이름으로 냄) |
 
 지표는 패키지가 전역 등록하지 않고, 생성자에 `prometheus.Registerer` 를 받아 등록한다(테스트가 자기 레지스트리로 값을 읽는다). Prometheus·Grafana 설치와 대시보드는 §15.
 
@@ -390,29 +419,30 @@ deploy/
 | Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
 | Mac (`scripts/loadtest.sh` 판정 때만, 잠깐) | **19190** | Prometheus port-forward (손으로 연 19090 과 겹치지 않게) |
 | Mac (port-forward 때만) | **18443** | Argo CD 웹 UI (3단계, §16). 파드 안은 443 |
-| 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker 지표 / redis |
+| 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker·collector 지표(collector 는 자기 파드 안 8001, 워커와 같은 번호지만 다른 파드) / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
 
 ## 12. 코드 구조
 
 ```
-cmd/gateway  cmd/worker  cmd/mockllm      # main: 설정 읽기 → 조립 → 실행 → 신호로 종료
+cmd/gateway  cmd/worker  cmd/mockllm  cmd/collector      # main: 설정 읽기 → 조립 → 실행 → 신호로 종료
 internal/config     # 환경변수 읽기·검증 도우미
 internal/openai     # 요청·응답·오류 타입, 검증, 오류 JSON 쓰기
 internal/redistest  # 테스트 도우미: TEST_REDIS_ADDR 연결, 없으면 Skip, 테스트별 키 접두사, Eventually
 internal/queue      # Stream: 그룹 · 넣기 · 읽기 · Done · 하트비트(소유권 확인) · 회수 · lag
 internal/reply      # 응답 List: 넣기 · 조각 넣기 · 마커 · 취소 키 · 분배기 · StreamState(수신 규칙)
-internal/slots      # 전역 슬롯 Lua: hasCapacity · acquire · renew · release
+internal/slots      # 전역 슬롯 Lua: hasCapacity · acquire(점수 선택, §5.1) · renew · release · StoreLoad(지표 스냅샷 쓰기) · load.go(스냅샷 계약)
 internal/breaker    # 회로 차단: Fail · Success · Open
 internal/backend    # BACKENDS 파싱·검증, 백엔드 HTTP 호출(Chat · ChatStream), 결과 분류
 internal/worker     # 처리 루프 · 회수 루프 · 종료
 internal/gateway    # HTTP 핸들러 · 수용 제어 · 대기 · 종료
-internal/mockllm    # 모의 서버 핸들러 · 장애 주입
+internal/mockllm    # 모의 서버 핸들러 · 장애 주입 · 대기열 · vLLM 흉내 지표
+internal/collector  # 백엔드 /metrics 파서 · 백엔드별 수집 고루틴 → slots.StoreLoad
 internal/e2e        # 프로세스 안 끝-끝 테스트 (진짜 Redis 필요)
 ```
 
-의존 방향: `cmd → gateway·worker·mockllm → queue·reply·slots·breaker·backend → openai·config`. 아래 층은 위 층을 import 하지 않는다. 모든 Redis 키 이름은 접두사(`llmgw:` 기본, 테스트는 임의 값)를 받아 만든다.
+의존 방향: `cmd → gateway·worker·mockllm·collector → queue·reply·slots·breaker·backend → openai·config`. 아래 층은 위 층을 import 하지 않는다. 모든 Redis 키 이름은 접두사(`llmgw:` 기본, 테스트는 임의 값)를 받아 만든다.
 
 ## 13. CPU 기준 HPA 가 맞지 않는 이유 (ADR-190-3, 2단계에서 숫자로 보강)
 
@@ -440,6 +470,10 @@ LLM 요청 처리 시간의 대부분은 백엔드(GPU) 응답을 **기다리는
 | 처리는 최소 한 번(드물게 같은 요청을 두 번 호출) | 소유권 확인 하트비트로 드물게 만들었고, 게이트웨이가 첫 응답만 쓴다 |
 | 수용 제어가 동시 요청 수만큼 `MAX_QUEUE` 를 넘을 수 있다 | 상한이 아니라 근처로 묶는 장치. 원자화는 비용 대비 이득이 작다 |
 | 포화 때 만료 작업이 여유가 생길 때까지 `lag` 에 남는다 | 여유가 생기면 슬롯 없이 바로 치워진다. 2단계 부하에서 영향을 숫자로 확인한다 |
+| 모의 서버의 지표는 게이트웨이가 보낸 요청의 함수라, 진짜 vLLM 이 주는 "다른 클라이언트까지 포함한 독립 정보"가 아니다 | 모의 대기열 · KV 는 이 시스템이 보낸 부하로만 생긴다. 그래서 점수 방식의 이득은 모의 백엔드에서 **구성한 상황**(실제 능력과 슬롯 수가 다름)에서만 보이며, 진짜 vLLM 에서의 효과는 주장하지 않는다 |
+| 진짜 vLLM 은 지표가 읽히는 것만 확인하고 분배 비교는 하지 않는다 | 모델 서버 PC 한 대 · 요청 부하를 걸지 않는 원칙. 분배 비교(V5)는 모의 백엔드로만 한다(ADR-064) |
+| 분배 비교는 구성마다 **한 번씩** 측정한 값이다 | 반복 · 신뢰구간이 없어, 차이가 30초 구간별 퍼짐 안이면 "차이를 확인하지 못함"으로 적는다(§15.8) |
+| 수집 주기만큼 낡은 지표로 고른다(기본 500ms, 진짜 vLLM 은 `metrics_interval` 5s) | `used_snap` 대비 보낸 만큼을 더하는 추정 대기(§5.1)로 보정하지만 다른 워커의 선택 직후 변화는 다음 수집까지 `used` 로만 보인다 |
 | 슬롯 반납 후 최대 200ms 빈틈 | 반납 알림은 2단계 숫자를 보고 정한다 |
 | Redis 재시작 시 진행 중 요청은 504 | 영속성 없음(ADR-010). 그룹은 자동 복구 |
 | 게이트웨이 파드가 죽으면 그 파드의 대기 요청은 사라진다 | 클라이언트 연결도 같이 끊긴다(ADR-014) |
@@ -465,11 +499,14 @@ deploy/
   components/
     scale-keda/          # worker ScaledObject (redis-streams streamLength, ADR-029)
     scale-cpu-hpa/       # worker HPA (CPU) — 비교 실험용
+    collector/           # 수집기 Deployment 1 (§1, ADR-060) — vllm · load-score* 구성이 가져다 쓴다
   overlays/
     load/                # 부하 기준 구성: 보정한 모의 지연(15.3), 워커 고정 2
     load-hpa/            # load + scale-cpu-hpa
     load-keda/           # load + scale-keda
     load-fixed12/        # load + 워커 고정 12 (L2 비교용)
+    load-score/          # 지표 기반 분배 비교(§15.8): 모의 3대 같은 계층 · 워커 4 고정 · collector · ROUTING_MODE=score
+    load-score-slots/    # load-score 와 ROUTING_MODE=slots 만 다름
   loadtest/              # k6 Job · 스크립트 ConfigMap (ADR-023). 결과는 저장소 루트 loadtest/results/(git 제외)
 ```
 
@@ -561,6 +598,42 @@ deploy/
 - **TTFT 의 꼬리는 게이트웨이가 아니라 큐 대기다.** p50 에서는 게이트웨이가 더한 지연이 0.05s 뿐이고, p95 의 4.4s 는 12 rps 로 오른 직후 워커가 늘기 전에 쌓인 대기로 본다(구간별로 나눠 확인하지는 않음, `TODO(verify)`). 429 26건도 같은 순간이다(§14 의 급증 첫 구간과 같은 현상).
 - **조각마다 보내기(ADR-039) · 분배기 하나씩 꺼내기(ADR-048)는 그대로 둔다.** 12 rps 에서 워커의 조각 push 약 1,800/s(최대 1,911/s), 분배기 pop 파드당 최대 1,032/s, Redis CPU 최대 0.115 코어. 넘침 · orphan 이 0 이라 묶음 · `BLMPOP` 을 넣을 숫자가 나오지 않았다.
 - 게이트웨이 조각 수가 워커 합보다 약 3.5% 많게 잡힌 것은 워커 파드가 늘며 새 시계열의 앞부분이 `increase` 에 잡히지 않은 탓으로 본다(`TODO(verify)`).
+
+### 15.8 지표 기반 분배 비교 (V5, ADR-053 ~ 068)
+
+**무엇을 비교하나.** 같은 계층의 모의 백엔드 셋(mock-a · mock-b · mock-c)에 같은 부하를 걸고, 워커의 `ROUTING_MODE` 만 `slots`(`load-score-slots`) ↔ `score`(`load-score`) 로 바꾼다. 둘의 차이는 `ROUTING_MODE` 한 줄이다.
+
+**구성(`deploy/overlays/load-score`):** 모의 3대 모두 계층 1, 슬롯 한도 각 16, `MOCK_QUEUE_MAX` 16. `mock-c` 만 실제 처리 능력이 작다(`MOCK_MAX_CONCURRENCY` 2 · `MOCK_KV_CAPACITY_TOKENS` 1024, mock-a · b 는 16 · 4096) — 슬롯 한도(16)가 실제 능력(2)을 과대평가하는 상황을 일부러 만든 것이다. 워커 4개 고정(KEDA 없음 · `WORKER_CONCURRENCY` 4), collector 1개(`COLLECT_INTERVAL` 기본). 진짜 vLLM 은 쓰지 않는다.
+
+**부하(k6 `MIX`):** 스트림, `constant-arrival-rate` 4 rps 300초(앞 30초는 판정에서 뺀다). 요청 i 는 `i % 10 < 3` 이면 긴 요청(`max_tokens` 512), 아니면 짧은 요청(32), 프롬프트 고정(70 : 30). 요약에 짧은 · 긴 요청별 TTFT 를 따로 남긴다. 모의 지연(§15.3) 기준 짧은 요청 ≈ 0.72s · 긴 요청 ≈ 5.5s, 평균 ≈ 2.15s 라 평균 동시 ≈ 8.6, 워커 동시 상한 16 대비 가동률 ≈ 0.54 이다. 실행: `scripts/loadtest.sh load-score-slots MIX` → `scripts/loadtest.sh load-score MIX`(`scripts/monitoring.sh up` 뒤).
+
+**판정(돌리기 전에 고정, 30초 이후 구간):**
+
+| 판정 | 조건 |
+| --- | --- |
+| 효과 있음 | 점수 방식의 `mock-c` 비중이 지금 방식보다 5%p 이상 낮고, 워커 TTFT(`llmgw_worker_stream_ttft_seconds`, 전체) 평균이 15% 이상 낮다 |
+| 차이를 확인하지 못함 | 둘 중 하나라도 30초 구간별 퍼짐(최대 − 최소) 안에 들어간다 |
+| 작은 개선(1회라 불확실) | 그 밖 |
+
+선행 확인: 지금 방식 런 중 `mock-c` 의 `vllm:num_requests_waiting > 0` 인 순간이 있어야 한다(없으면 측정 무효).
+
+**스크랩:** `deploy/monitoring/config/prometheus.yml` 에 `collector`(파드 안 8001)가 대상으로 들어가 `llmgw_collector_*` 를 읽는다. 모의 백엔드 파드의 `vllm:*` 는 기존 모의 서버 스크랩이 그대로 읽는다(판정용 `vllm:num_requests_waiting` 의 `mock-c` 값). 수집기가 Redis 에 쓴 값은 `llmgw_collector_load` 로도 볼 수 있다.
+
+**결과(V5, 각 1번):** _(메인이 채운다 — 아래 항목)_
+
+| 항목 | load-score-slots | load-score |
+| --- | --- | --- |
+| `mock-c` 비중 | | |
+| 워커 TTFT 평균 · p50 · p95 | | |
+| 짧은 · 긴 요청별 k6 TTFT | | |
+| 429 · `fallbacks_total` · `backend_requests{result=busy}` | | |
+| `mock-c` `waiting` 최대 | | |
+| `picks_total{by}` | | |
+| 노드 CPU 최대 | | |
+
+판정: _(채울 것)_
+
+**끝-끝 테스트(`internal/e2e/score_test.go`, 프로세스 안, 수집 주기 100ms):** 같은 계층의 모의 둘 — 하나는 처리 1 · 대기열, 슬롯 한도는 더 크게 — 에서 같은 요청 48개를 보내 점수 방식이 대기열 쪽 비중을 슬롯 방식보다 15%p 이상 낮춘다(관측: 슬롯 100% · 점수 약 31%) / 수집기를 멈추면 스냅샷이 `max_age` 뒤 사라지고 `picks_total{by=slots}` 만 오른다 / 기본 모드는 지표가 있어도 `by=slots` 만 오른다.
 
 ## 16. 3단계: CI · GitOps 배포 (ADR-031 ~ 033)
 
