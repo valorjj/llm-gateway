@@ -572,3 +572,71 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 - **목표:** KEDA 구성에서 `stream` 시나리오를 한 번 돌려 TTFT(게이트웨이 · 워커) · 조각 간격 · 취소 없음 · Redis 명령 수 · 분배기 처리량을 숫자로 남긴다. ADR-039 · 048 의 "측정 뒤 결정" 에 답할 숫자다.
 - **보고할 숫자:** k6 `http_req_waiting` p50/p95, 게이트웨이 · 워커 TTFT p50/p95 와 그 차이, 조각 간격 p95, `streams_total` 결과별, `stream_redis_pushes_total` 의 초당 값, `dispatcher_pops_total` 의 초당 값, Redis CPU, 워커 수 변화.
 - **끝나면:** 앱 · 관측 · KEDA 를 내린다(상시 규칙 9). 진짜 vLLM 은 이 측정에 쓰지 않는다.
+
+## 여유 주간 — vLLM 보강: 지표 기반 분배 (ADR-053 ~ 060, 조사: `docs/sessions/S1.md`) — 설계 초안, R4 리뷰 전
+
+> 이 절은 **설계 초안**이다. R4 리뷰 뒤 갈리는 것은 사용자에게 하나씩 묻고, 그다음 태스크 명세(T21 ~)로 바꿔 쓴다.
+
+### 그림
+
+```
+mock-a/b/c ─┐ GET /metrics (모의 1s, 진짜 vLLM 5s)
+vllm ───────┤
+            ▼
+     collector (Deployment 1개, 새 바이너리 cmd/collector)
+            │ HSET {prefix}load:{backend} waiting kv at  + PEXPIRE 3×주기
+            ▼
+          Redis ◀── acquire.lua: 같은 계층 후보의 슬롯 ZSET + load 해시를 읽어 점수로 고르고 슬롯 ZADD
+                         ▲
+                       worker (지표를 직접 긁지 않음)
+```
+
+### 1. 수집기 (`cmd/collector`, `internal/collector`) — ADR-055 · 056 · 058
+- **입력:** 워커와 같은 `BACKENDS`(ConfigMap · `url_env` 그대로 — vllm 구성에서는 같은 Secret 을 환경변수로 받는다), `REDIS_ADDR`, `KEY_PREFIX`, `COLLECT_INTERVAL`(기본 1s, 모의 서버), 백엔드 항목의 선택 필드 `metrics_interval`(vllm 구성의 backends.json 에 `"5s"`), `COLLECT_TIMEOUT`(기본 2s, 주기보다 짧아야 함).
+- **동작:** 백엔드마다 고루틴 하나가 `ticker` 로 `GET {url}/metrics` → 두 지표만 뽑는다. 라벨 집합이 여럿이면(엔진 · 모델별) `waiting` 은 합, `kv` 는 최댓값. 둘 다 있으면 `HSET load:{name} waiting <int> kv <float> at <ms>` + `PEXPIRE` 3 × 주기. 하나라도 없거나 읽기 실패면 **쓰지 않는다**(키는 스스로 만료 → ADR-054 대체 동작).
+- **파서:** 표준 라이브러리로 텍스트 형식의 필요한 줄만 읽는 작은 파서(`# ` 줄 무시, `이름{라벨} 값` / `이름 값`). `prometheus/common/expfmt` 는 go.sum 에 간접 의존으로 이미 있지만 직접 쓰면 새 직접 의존이 된다 → **열린 질문 Q1**.
+- **지표(자기 것):** `llmgw_collector_scrapes_total{backend,result=ok|error|missing}`, `llmgw_collector_scrape_seconds{backend}`(히스토그램), `llmgw_collector_load{backend,metric=waiting|kv}`(gauge, 마지막으로 쓴 값).
+- **수명:** replicas 1, 리더 선출 없음(두 개가 떠도 같은 값을 덮어쓸 뿐 해가 없다 — 롤링 중 잠깐 둘). `SIGTERM` 에 고루틴 정리. 진짜 vLLM 주소 · 서빙 이름은 로그에 남기지 않는다(백엔드 이름만).
+
+### 2. 슬롯 선택 (`internal/slots/acquire.lua`, `slots.go`) — ADR-054 · 057
+- **키:** `KEYS[1..N]` 슬롯 ZSET(지금과 같음), `KEYS[N+1..2N]` 같은 순서의 `load:{name}` 해시. `ARGV` 끝에 `mode`(`slots`|`score`), 가중치 `a b c`.
+- **순서:**
+  1. 지금처럼 각 후보의 만료 임대를 지우고 `free = limit − ZCARD`.
+  2. `free > 0` 인 후보 중 가장 낮은 계층 = `T`. 없으면 0.
+  3. `mode=slots` 이거나, `T` 의 `free > 0` 후보 중 **하나라도** load 해시가 없으면 → 지금과 **똑같이** `free` 최대(동점은 설정 순서).
+  4. 아니면 그 후보들로 `qn = (q − qmin)/(qmax − qmin)`(모두 같으면 0), `score = a·free/limit + b·(1 − qn) + c·(1 − kv)` 최대(동점은 설정 순서, 엄격한 `>`).
+  5. 고른 후보에 `ZADD` · `PEXPIRE` (지금과 같음). 반환은 `{index, used_score(0|1)}`.
+- **`HasCapacity`** 는 바꾸지 않는다(지표는 "자리가 있나"를 바꾸지 않음).
+- **Go 쪽:** `Acquire` 가 `Picked{Name, Token, Scored bool}` 같은 결과를 돌려주도록 넓히거나, 기존 시그니처에 `scored` 를 더한다(명세에서 하나로). `Slots` 에 `Mode`, 가중치를 생성 시 넣는다.
+
+### 3. 워커 (`internal/worker`, `cmd/worker`)
+- **설정:** `ROUTING_MODE`(`score` 기본 | `slots`), `SCORE_WEIGHTS`(`"1,1,1"`, 음수 금지 · 합 > 0). 시작할 때 검증.
+- **지표:** `llmgw_worker_picks_total{backend,by=score|slots}` — 점수로 골랐는지 대체 동작이었는지. 이 값으로 "수집기가 죽으면 지금 방식으로 돌아간다"를 테스트 · 측정에서 보인다.
+- 그 밖의 흐름(회로 · 시도한 후보 빼기 · 폴백)은 바꾸지 않는다.
+
+### 4. 모의 서버 (`internal/mockllm`, `cmd/mockllm`) — ADR-059
+- **대기열:** `MOCK_QUEUE_MAX`(기본 0). 0 이면 지금과 똑같다. 양수면 `inflight ≥ MOCK_MAX_CONCURRENCY` 일 때 그 길이까지 기다리게 하고(요청 컨텍스트가 끝나면 빠짐), 넘치면 429. 기다리는 시간은 TTFT 에 들어간다(진짜 vLLM 과 같음).
+- **vLLM 흉내 지표**(이름은 0.35.0 과 같음, `llmgw_` 규칙의 의도한 예외): `vllm:num_requests_waiting`(대기 수), `vllm:num_requests_running`(처리 중), `vllm:kv_cache_usage_perc` = `min(1, Σ 처리 중 요청의 (프롬프트 토큰 + 계획한 출력 토큰) / MOCK_KV_CAPACITY_TOKENS)`. 받는 순간 예약하는 단순화(진짜는 생성하며 늘어남) — `// yagni:` 로 남긴다. `MOCK_KV_CAPACITY_TOKENS` 기본값은 명세에서(긴 요청 몇 개로 0.5 를 넘는 정도).
+- **주의 — 대기열이 차려면** 워커의 슬롯 한도(`max_concurrency`)가 모의 서버의 `MOCK_MAX_CONCURRENCY` 보다 커야 한다(같으면 게이트웨이가 넘치게 보내지 않아 대기 수가 늘 0). 비교 구성에서 슬롯 한도 24 · 모의 동시 16 · 대기열 16 처럼 둔다(값은 명세에서).
+
+### 5. 비교 구성 · 부하 · 판정 — ADR-060
+- **구성:** `deploy/overlays/load-score` — `load` 를 바탕으로 모의 3대를 **모두 계층 1**, 위 슬롯 · 대기열 값, 수집기 추가. 워커 수는 고정(KEDA 를 빼 흔들림을 줄인다, 예: 4) — **열린 질문 Q2**.
+- **부하:** k6 `MIX` 시나리오 — 스트림, 같은 도착률, 짧은 요청(`max_tokens` 32) 70% · 긴 요청(512) 30%, 시드 고정. 시작 직후 `mock-c` 에 `PUT /admin/fault {"latency_ms": …}` 로 첫 조각 지연을 올린다(`loadtest.sh` 가 하거나 시나리오 앞단계에서).
+- **순서:** `ROUTING_MODE=slots` 한 번 → `score` 한 번(같은 구성, 워커 환경변수만 바꿔 재시작).
+- **판정 기준(돌리기 전에 고정, 초안):** 게이트웨이 TTFT p95 가 점수 방식에서 **20% 이상** 낮으면 "효과 있음", 5% 안이면 "차이를 확인하지 못함", 그 사이는 "작은 개선(1회라 불확실)". 함께 보는 값: TTFT p50, 429 비율, 백엔드별 처리 분포(`mock-c` 비율), `picks_total{by}`. — **열린 질문 Q3**(기준 값).
+
+### 6. 테스트 (검증 조건의 뼈대)
+- `slots`: 표 주도 — 지표 없음 → 지금과 같은 선택 / 지표 있음 → 점수 최대 / 계층 일부만 지표 → 대체 / 대기 수 모두 같음 → qn 0 / free 0 은 점수가 높아도 제외 / 동점 → 설정 순서 / `mode=slots` 는 지표 무시. 실제 Redis(`TEST_REDIS_ADDR`)로, SKIP 수 보고.
+- `collector`: `httptest` 로 vLLM 형식 본문(라벨 여럿 · 지표 없음 · 500 · 느림)을 주고 Redis 해시 · TTL · 자기 지표 확인. 시계는 주입.
+- `mockllm`: 대기열 0 은 기존 테스트 그대로 통과, 대기열 > 0 에서 대기 · 429 · 컨텍스트 취소로 빠짐, 지표 값.
+- `e2e`: 수집기 + 모의 2대(하나만 대기 수가 높음)에서 요청이 다른 쪽으로 가는지, 수집기를 멈추면 TTL 뒤 `by=slots` 로 바뀌는지.
+
+### 7. 나누기 (초안)
+- 먼저 계약: Redis 키 `{prefix}load:{name}` 해시(`waiting` 정수 · `kv` 0~1 실수 · `at` ms), TTL = 3 × 주기.
+- **T21** 모의 서버 대기열 · vLLM 지표 ∥ **T22** 수집기 ∥ **T23** acquire.lua · 워커 설정 · 지표 (파일이 겹치지 않음) → **T24** 비교 구성 · k6 `MIX` · e2e · architecture → **V5** 비교 측정(각 1번) → 진짜 vLLM 지표 읽힘 확인(메인, 채팅 요청 없이 수집기 지표만).
+
+### 열린 질문 (R4 뒤 사용자에게 하나씩)
+- **Q1** 지표 파서: 표준 라이브러리 작은 파서(초안 권장) vs `prometheus/common/expfmt` 직접 사용.
+- **Q2** 비교 구성의 워커 수: 고정(초안 권장) vs KEDA.
+- **Q3** 판정 기준 값: p95 20% / 5%(초안).
+- **Q4** `ROUTING_MODE` 기본값: `score`(지표가 없으면 어차피 지금과 같음, 초안) vs `slots`.
