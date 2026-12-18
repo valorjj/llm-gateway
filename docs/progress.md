@@ -5,7 +5,7 @@
 ## 2026-12-18 — vLLM 보강: 지표 기반 분배 구현과 측정 · weather-chat 연결 결정
 - **한 일:** vLLM 지표(`num_requests_waiting` · `kv_cache_usage_perc`)로 백엔드를 고르는 분배를 설계(ADR-053 ~ 068, 조사 S1 · 리뷰 R4) → T21 모의 대기열 · 지표 / T22 수집기 / T23 acquire.lua 점수 / T24 배포 · k6 MIX / T25 e2e · 문서 → V5 비교 측정. weather-chat 을 게이트웨이에 연결하고 포트폴리오는 "저장소는 따로, 이야기는 하나"로 가기로 함(ADR-069). 상세는 `docs/sessions/S1.md` · `R4.md` · `T21.md` ~ `T25.md` · `V5.md`.
 - **검증 결과:** `TEST_REDIS_ADDR=localhost:16379 go test -race -count=1 -v ./...` PASS 300 · FAIL 0 · SKIP 0. V5(MIX 4 rps 300초, 앞 30초 제외): `mock-c` 비중 23.4% → 14.6%, 워커 TTFT 평균 0.834 → 0.653s(−21.7%), k6 짧은 요청 TTFT p95 4.38 → 1.09s, 429 · 5xx 0 → 판정 「효과 있음(1회)」(architecture §15.8).
-- **다음 할 일:** 워커 기본 분배 방식을 바꿀지 사용자에게 묻는다(ADR-067). 메인의 진짜 vLLM 지표 읽힘 확인(채팅 요청 없음). 푸시(승인 뒤). 그다음 ADR-069 순서 — 모델 서버 PC 의 WSL 로 이전 → weather-chat 연결. 후속: `TestAdmissionControl` 플레이크.
+- **다음 할 일:** (끝남) 기본 분배 방식은 `slots` 유지(ADR-070), 진짜 vLLM 지표 읽힘 확인 — 5초 주기 `ok` 증가 · Redis 다섯 필드 · `PTTL` ≤ 15000 · 채팅 요청 0(`docs/sessions/V5.md` 추가). 남은 것: 푸시(승인 뒤). 그다음 ADR-069 순서 — 모델 서버 PC 의 WSL 로 이전 → weather-chat 연결. 후속: `TestAdmissionControl` 플레이크.
 
 ## 2026-12-18 — vLLM 보강: 스트리밍(SSE) 구현과 측정
 - **한 일:** 여유 주간을 vLLM 보강에 쓰기로 하고(ADR-035) 첫 항목 스트리밍을 설계(ADR-036 ~ 039) → R3 리뷰(지적 16건) → 세부 결정 13건(ADR-040 ~ 052) → T16 전달 계약 · T17 모의 SSE · T18 워커 · T19 게이트웨이 · T20 e2e · k6 · 문서 → V4 측정. 상세는 `docs/sessions/R3.md` · `T16.md` ~ `T20.md` · `V4.md`.
