@@ -619,19 +619,21 @@ deploy/
 
 **스크랩:** `deploy/monitoring/config/prometheus.yml` 에 `collector`(파드 안 8001)가 대상으로 들어가 `llmgw_collector_*` 를 읽는다. 모의 백엔드 파드의 `vllm:*` 는 기존 모의 서버 스크랩이 그대로 읽는다(판정용 `vllm:num_requests_waiting` 의 `mock-c` 값). 수집기가 Redis 에 쓴 값은 `llmgw_collector_load` 로도 볼 수 있다.
 
-**결과(V5, 각 1번):** _(메인이 채운다 — 아래 항목)_
+**결과(V5, 각 1번, 앞 30초 제외 · 상세 `docs/sessions/V5.md`):**
 
 | 항목 | load-score-slots | load-score |
 | --- | --- | --- |
-| `mock-c` 비중 | | |
-| 워커 TTFT 평균 · p50 · p95 | | |
-| 짧은 · 긴 요청별 k6 TTFT | | |
-| 429 · `fallbacks_total` · `backend_requests{result=busy}` | | |
-| `mock-c` `waiting` 최대 | | |
-| `picks_total{by}` | | |
-| 노드 CPU 최대 | | |
+| `mock-c` 비중 (30초 구간 범위) | 23.4% (19.2 ~ 26.0%) | **14.6%** (11.0 ~ 19.2%) |
+| 워커 TTFT 평균 · p50 · p95 | 0.834 · 0.413 · 2.459s | **0.653** · 0.389 · 1.549s |
+| 30초 구간 평균 TTFT 범위 | 0.747 ~ 0.914s | 0.577 ~ 0.708s |
+| k6 짧은 요청 TTFT p50 · p95 | 417 · 4,380ms | 418 · **1,088ms** |
+| k6 긴 요청 TTFT p50 · p95 | 416 · 1,694ms | 414 · 1,144ms |
+| 429 · `fallbacks_total` · `backend_requests{result=busy}` | 0 · 0 · 0 | 0 · 0 · 0 |
+| `mock-c` `waiting` 최대 | 3 | 2 |
+| `picks_total{by}` | slots 1,080 | score 1,080 |
+| 노드 CPU 최대 | 6.6% | 6.5% |
 
-판정: _(채울 것)_
+판정: **효과 있음(1회).** `mock-c` 비중 −8.9%p, 워커 TTFT 평균 −21.7% 로 두 기준을 넘고, 30초 구간별 평균 TTFT 범위가 두 런에서 겹치지 않는다. 한계: 점수는 느린 백엔드로 가는 **비중**을 줄일 뿐, 그리로 간 요청의 꼬리(`mock-c` p95 7.8s → 8.9s)는 줄이지 않는다 — 0.5초 스냅샷 사이에 몰리는 요청은 보정(`used_now − used_snap`)이 일부만 덮는다.
 
 **끝-끝 테스트(`internal/e2e/score_test.go`, 프로세스 안, 수집 주기 100ms):** 같은 계층의 모의 둘 — 하나는 처리 1 · 대기열, 슬롯 한도는 더 크게 — 에서 같은 요청 48개를 보내 점수 방식이 대기열 쪽 비중을 슬롯 방식보다 15%p 이상 낮춘다(관측: 슬롯 100% · 점수 약 31%) / 수집기를 멈추면 스냅샷이 `max_age` 뒤 사라지고 `picks_total{by=slots}` 만 오른다 / 기본 모드는 지표가 있어도 `by=slots` 만 오른다.
 
