@@ -5,7 +5,7 @@
 
 | 머리글자 | 목적 | 다음 번호 |
 | --- | --- | --- |
-| T | 구현 | T24 |
+| T | 구현 | T26 |
 | R | 독립 리뷰 | R5 |
 | S | 조사 | S2 |
 | V | 검증 | V5 |
@@ -16,4 +16,5 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| (없음) | | | |
+| T24 | 배포 · 이미지 · 부하 | `Dockerfile`, CI, `deploy/`, `scripts/loadtest.sh`, `deploy/loadtest/k6` | 2026-12-18 |
+| T25 | e2e · architecture | `internal/e2e`, `docs/architecture.md` | 2026-12-18 |
