@@ -16,5 +16,4 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| T24 | 배포 · 이미지 · 부하 | `Dockerfile`, CI, `deploy/`, `scripts/loadtest.sh`, `deploy/loadtest/k6` | 2026-12-18 |
-| T25 | e2e · architecture | `internal/e2e`, `docs/architecture.md` | 2026-12-18 |
+| (없음) | | | |
