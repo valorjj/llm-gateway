@@ -2,6 +2,11 @@
 
 최신 항목을 위에 둔다. 형식: `날짜 — 한 일 / 검증 결과 / 다음 할 일`.
 
+## 2026-12-18 — vLLM 보강: 스트리밍(SSE) 구현과 측정
+- **한 일:** 여유 주간을 vLLM 보강에 쓰기로 하고(ADR-035) 첫 항목 스트리밍을 설계(ADR-036 ~ 039) → R3 리뷰(지적 16건) → 세부 결정 13건(ADR-040 ~ 052) → T16 전달 계약 · T17 모의 SSE · T18 워커 · T19 게이트웨이 · T20 e2e · k6 · 문서 → V4 측정. 상세는 `docs/sessions/R3.md` · `T16.md` ~ `T20.md` · `V4.md`.
+- **검증 결과:** `TEST_REDIS_ADDR=localhost:16379 go test -race -count=1 -v ./...` PASS 227 · FAIL 0 · SKIP 0. V4(load-keda STREAM): 게이트웨이 TTFT p50 0.43s · p95 4.87s, 워커 TTFT p50 0.38s · p95 0.50s, 조각 간격 p95 24ms, 200 2136 · 429 26 · `[DONE]` 누락 0, 워커 1 → 7, 조각 push 최대 1,911/s · Redis CPU 최대 0.115 코어(architecture §15.7).
+- **다음 할 일:** 푸시. 진짜 vLLM 으로 스트림 한 번 연결 확인(부하 없이). 그 뒤 vLLM 보강의 다음 항목(지표 기반 분배 등)을 할지, 회고로 넘어갈지 사용자에게 묻는다.
+
 ## 2026-12-18 — D1 소개 README
 - **한 일:** 결과 표현을 표 + mermaid 그래프로 정함(ADR-034). D1 으로 README 완성 — 핵심 결과 · 구성도 · V3 표와 그래프 셋 · 설계 판단 5개 · 실행 방법 · 한계. 상세는 `docs/sessions/D1.md`.
 - **검증 결과:** 링크 5/6 존재(캡처 그림만 대기), 표 5행 §13 과 동일, README 의 실행 명령 그대로 실행(curl 200, Argo CD `Synced/Healthy` → down 깨끗), `go test -race ./...` 전부 ok, 공개 규칙 grep 0건.
