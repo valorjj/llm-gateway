@@ -11,8 +11,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,9 +77,52 @@ type Options struct {
 	// dead worker); abandoned jobs are left for the reclaim loop of another pod.
 	ShutdownTimeout time.Duration
 
+	// Backend choice within a tier (ADR-057 · 067): RoutingMode is RoutingSlots
+	// (default, "" too) or RoutingScore; ScoreWeights are a, b, c of the score.
+	RoutingMode  string
+	ScoreWeights [3]float64
+
 	Registerer prometheus.Registerer // nil: metrics are kept but not exposed
 	Logger     *slog.Logger          // nil: slog.Default()
 	Now        func() time.Time      // nil: time.Now (job deadlines are wall-clock ms)
+}
+
+// Routing modes of Options.RoutingMode (ROUTING_MODE).
+const (
+	RoutingSlots = "slots"
+	RoutingScore = "score"
+)
+
+// ParseScoreWeights parses SCORE_WEIGHTS: three comma-separated numbers, each
+// finite and >= 0, with a sum > 0.
+func ParseScoreWeights(raw string) ([3]float64, error) {
+	var w [3]float64
+	parts := strings.Split(raw, ",")
+	if len(parts) != 3 {
+		return w, fmt.Errorf("SCORE_WEIGHTS: want 3 comma-separated numbers, got %d", len(parts))
+	}
+	for i, p := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(p), 64)
+		if err != nil {
+			return w, fmt.Errorf("SCORE_WEIGHTS: item %d is not a number", i+1)
+		}
+		w[i] = v
+	}
+	return w, validWeights(w)
+}
+
+func validWeights(w [3]float64) error {
+	sum := 0.0
+	for i, v := range w {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("SCORE_WEIGHTS: item %d must be finite and >= 0", i+1)
+		}
+		sum += v
+	}
+	if math.IsInf(sum, 0) || sum <= 0 {
+		return errors.New("SCORE_WEIGHTS: sum must be > 0 and finite")
+	}
+	return nil
 }
 
 // shutdownMargin is the room Validate demands between STREAM_MAX_DURATION and
@@ -111,6 +157,15 @@ func (o *Options) Validate() error {
 	chk(o.StreamIdleTimeout < o.StreamMaxDuration, "STREAM_IDLE_TIMEOUT must be < STREAM_MAX_DURATION")
 	chk(o.SlotLease >= 2*o.HeartbeatInterval, "SLOT_LEASE must be >= 2 x HEARTBEAT_INTERVAL")
 	chk(o.CancelPollInterval > 0, "CANCEL_POLL_INTERVAL must be > 0")
+	switch o.RoutingMode {
+	case "", RoutingSlots:
+	case RoutingScore:
+		if err := validWeights(o.ScoreWeights); err != nil {
+			errs = append(errs, err)
+		}
+	default:
+		errs = append(errs, errors.New("ROUTING_MODE must be slots or score"))
+	}
 	// yagni: ShutdownTimeout 0 means "abandon at once" (tests imitate a dead worker), so no margin is needed.
 	chk(o.ShutdownTimeout == 0 || o.StreamMaxDuration+shutdownMargin <= o.ShutdownTimeout, "STREAM_MAX_DURATION + 5s must be <= SHUTDOWN_TIMEOUT")
 	return errors.Join(errs...)
@@ -131,6 +186,7 @@ type metrics struct {
 	chunks        *prometheus.CounterVec
 	pushes        prometheus.Counter
 	cancelled     *prometheus.CounterVec
+	picks         *prometheus.CounterVec
 }
 
 func newMetrics(reg prometheus.Registerer) *metrics {
@@ -155,9 +211,10 @@ func newMetrics(reg prometheus.Registerer) *metrics {
 		chunks:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_stream_chunks_total", Help: "Stream chunks pushed."}, []string{"backend"}),
 		pushes:    prometheus.NewCounter(prometheus.CounterOpts{Name: "llmgw_worker_stream_redis_pushes_total", Help: "Redis pushes made for streams (chunks, end, abort)."}),
 		cancelled: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_cancelled_total", Help: "Jobs stopped because the client left, by phase."}, []string{"phase"}),
+		picks:     prometheus.NewCounterVec(prometheus.CounterOpts{Name: "llmgw_worker_picks_total", Help: "Backend choices, by how they were made."}, []string{"backend", "by"}),
 	}
 	if reg != nil {
-		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed, m.consDeleted, m.inflight, m.ttft, m.chunks, m.pushes, m.cancelled)
+		reg.MustRegister(m.jobs, m.queueWait, m.capacityWaits, m.backendReqs, m.backendDur, m.fallbacks, m.breakerOpened, m.reclaimed, m.consDeleted, m.inflight, m.ttft, m.chunks, m.pushes, m.cancelled, m.picks)
 	}
 	return m
 }
@@ -193,12 +250,16 @@ func New(o Options) (*Worker, error) {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	var slotOpts []slots.Option
+	if o.RoutingMode == RoutingScore {
+		slotOpts = append(slotOpts, slots.WithScore(slots.Weights{A: o.ScoreWeights[0], B: o.ScoreWeights[1], C: o.ScoreWeights[2]}))
+	}
 	w := &Worker{
 		o:      o,
 		log:    o.Logger,
 		now:    o.Now,
 		q:      queue.New(o.Redis, o.Prefix),
-		slots:  slots.New(o.Redis, o.Prefix, o.SlotLease),
+		slots:  slots.New(o.Redis, o.Prefix, o.SlotLease, slotOpts...),
 		br:     breaker.New(o.Redis, o.Prefix, o.BreakerFailures, o.BreakerOpen, o.BreakerWindow),
 		m:      newMetrics(o.Registerer),
 		byName: map[string]backend.Backend{},
@@ -647,7 +708,8 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery, h *held) (*reply
 			}
 			return failReply(d, 502, "upstream_unavailable", "no backend available", prev, attempts), out
 		}
-		name, token, ok, err := w.slots.Acquire(ctx, avail)
+		pick, ok, err := w.slots.Pick(ctx, avail)
+		name, token := pick.Name, pick.Token
 		if err != nil && ctx.Err() != nil {
 			return w.stopped(ctx, phaseWaiting)
 		}
@@ -659,6 +721,11 @@ func (w *Worker) handle(ctx context.Context, d *queue.Delivery, h *held) (*reply
 			sleep(ctx, min(bo.next(), remaining))
 			continue
 		}
+		by := "slots"
+		if pick.Scored {
+			by = "score"
+		}
+		w.m.picks.WithLabelValues(name, by).Inc()
 		h.set(name, token)
 		bo.reset()
 		if prev != "" {

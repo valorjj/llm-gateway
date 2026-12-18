@@ -12,8 +12,9 @@ package slots
 //	at       integer        Redis TIME in ms when written
 //	max_age  integer > 0    ms after at that the snapshot counts as fresh (3 × scrape interval)
 //
-// The key's TTL equals max_age. A missing key, a missing or invalid field, or
-// now - at > max_age all mean "no metrics" for that backend.
+// The key's TTL equals max_age. A missing key, a missing or non-finite field,
+// waiting or used < 0, max_age <= 0, at in the future, or now - at > max_age
+// all mean "no metrics" for that backend. kv outside [0,1] is clamped, not rejected.
 const (
 	LoadFieldWaiting = "waiting"
 	LoadFieldKV      = "kv"

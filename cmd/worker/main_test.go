@@ -35,12 +35,19 @@ func TestLoad(t *testing.T) {
 		{"zero cancel poll", map[string]string{
 			"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "CANCEL_POLL_INTERVAL": "0s"}, "CANCEL_POLL_INTERVAL"},
 		{"bad duration", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "ATTEMPT_TIMEOUT": "soon"}, "ATTEMPT_TIMEOUT"},
+		{"score mode ok", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "ROUTING_MODE": "score", "SCORE_WEIGHTS": "2,1,0"}, ""},
+		{"bad routing mode", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "ROUTING_MODE": "random"}, "ROUTING_MODE"},
+		{"weights all zero", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "SCORE_WEIGHTS": "0,0,0"}, "SCORE_WEIGHTS"},
+		{"weights negative", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "SCORE_WEIGHTS": "1,-1,1"}, "SCORE_WEIGHTS"},
+		{"weights NaN", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "SCORE_WEIGHTS": "1,NaN,1"}, "SCORE_WEIGHTS"},
+		{"weights Inf", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "SCORE_WEIGHTS": "1,Inf,1"}, "SCORE_WEIGHTS"},
+		{"weights wrong count", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "SCORE_WEIGHTS": "1,1"}, "SCORE_WEIGHTS"},
 		{"zero concurrency", map[string]string{"REDIS_ADDR": "r:6379", "BACKENDS": goodBackends, "WORKER_CONCURRENCY": "0"}, "WORKER_CONCURRENCY"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, k := range []string{"REDIS_ADDR", "BACKENDS", "HEARTBEAT_INTERVAL", "CLAIM_MIN_IDLE", "ATTEMPT_TIMEOUT", "WORKER_CONCURRENCY", "POD_NAME",
-				"SLOT_LEASE", "STREAM_MAX_DURATION", "STREAM_IDLE_TIMEOUT", "SHUTDOWN_TIMEOUT", "CANCEL_POLL_INTERVAL"} {
+				"SLOT_LEASE", "STREAM_MAX_DURATION", "STREAM_IDLE_TIMEOUT", "SHUTDOWN_TIMEOUT", "CANCEL_POLL_INTERVAL", "ROUTING_MODE", "SCORE_WEIGHTS"} {
 				t.Setenv(k, "")
 			}
 			for k, v := range tc.env {

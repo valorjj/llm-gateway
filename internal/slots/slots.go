@@ -38,20 +38,38 @@ type Candidate struct {
 	Limit int
 }
 
+// Weights are the score weights of ModeScore (ADR-057):
+// score = A*free/limit + B*(1 - min(1, estimated waiting/limit)) + C*(1 - kv).
+type Weights struct{ A, B, C float64 }
+
 // Slots hands out and takes back leases.
 type Slots struct {
 	rdb    redis.UniversalClient
 	prefix string
 	lease  time.Duration
+	score  bool
+	w      Weights
 }
+
+// Option configures New.
+type Option func(*Slots)
+
+// WithScore makes Pick choose within a tier by score when every candidate with
+// room has fresh load metrics; otherwise it falls back to most free slots.
+// The default (no option) is always most free slots.
+func WithScore(w Weights) Option { return func(s *Slots) { s.score, s.w = true, w } }
 
 // New returns a Slots whose keys live under prefix. lease is how long a slot
 // is held before it expires on its own; it must be at least 1ms.
-func New(rdb redis.UniversalClient, prefix string, lease time.Duration) *Slots {
-	return &Slots{rdb: rdb, prefix: prefix, lease: lease}
+func New(rdb redis.UniversalClient, prefix string, lease time.Duration, opts ...Option) *Slots {
+	s := &Slots{rdb: rdb, prefix: prefix, lease: lease}
+	for _, o := range opts {
+		o(s)
+	}
+	return s
 }
 
-func (s *Slots) key(name string) string { return s.prefix + "slots:" + name }
+func (s *Slots) key(name string) string { return SlotKey(s.prefix, name) }
 
 // HasCapacity reports whether any candidate has a free slot, without taking one.
 func (s *Slots) HasCapacity(ctx context.Context, cands []Candidate) (bool, error) {
@@ -71,32 +89,57 @@ func (s *Slots) HasCapacity(ctx context.Context, cands []Candidate) (bool, error
 	return n == 1, nil
 }
 
+// Picked is the result of Pick.
+type Picked struct {
+	Name   string
+	Token  string
+	Scored bool // true when chosen by score, false when by free slots
+}
+
 // Acquire takes a slot on the candidate with the lowest tier that has room,
-// preferring the most free slots within the tier (ties: argument order).
+// preferring the most free slots within the tier (ties: argument order), or by
+// score when configured with WithScore (see Pick).
 // ok is false when every candidate is full or cands is empty.
 func (s *Slots) Acquire(ctx context.Context, cands []Candidate) (name, token string, ok bool, err error) {
+	p, ok, err := s.Pick(ctx, cands)
+	return p.Name, p.Token, ok, err
+}
+
+// Pick takes a slot like Acquire and also reports how it chose.
+func (s *Slots) Pick(ctx context.Context, cands []Candidate) (Picked, bool, error) {
 	if len(cands) == 0 {
-		return "", "", false, nil
+		return Picked{}, false, nil
 	}
-	token, err = newToken()
+	token, err := newToken()
 	if err != nil {
-		return "", "", false, err
+		return Picked{}, false, err
 	}
-	keys := make([]string, len(cands))
-	args := make([]any, 0, 2+2*len(cands))
-	args = append(args, s.lease.Milliseconds(), token)
+	n := len(cands)
+	keys := make([]string, 2*n)
+	args := make([]any, 0, 6+2*n)
+	mode := 0
+	if s.score {
+		mode = 1
+	}
+	args = append(args, s.lease.Milliseconds(), token, mode, s.w.A, s.w.B, s.w.C)
 	for i, c := range cands {
 		keys[i] = s.key(c.Name)
+		keys[n+i] = LoadKey(s.prefix, c.Name)
 		args = append(args, c.Tier, c.Limit)
 	}
-	idx, err := acquireScript.Run(ctx, s.rdb, keys, args...).Int()
+	res, err := acquireScript.Run(ctx, s.rdb, keys, args...).Slice()
 	if err != nil {
-		return "", "", false, fmt.Errorf("slots acquire: %w", err)
+		return Picked{}, false, fmt.Errorf("slots acquire: %w", err)
 	}
-	if idx == 0 {
-		return "", "", false, nil
+	if len(res) != 2 {
+		return Picked{}, false, fmt.Errorf("slots acquire: unexpected reply length %d", len(res))
 	}
-	return cands[idx-1].Name, token, true, nil
+	idx, _ := res[0].(int64)
+	scored, _ := res[1].(int64)
+	if idx < 1 || int(idx) > n {
+		return Picked{}, false, nil
+	}
+	return Picked{Name: cands[idx-1].Name, Token: token, Scored: scored == 1}, true, nil
 }
 
 // Renew extends a held slot to now + lease (Redis time). It returns false when

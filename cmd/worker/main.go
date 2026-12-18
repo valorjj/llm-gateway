@@ -62,12 +62,19 @@ func load() (settings, error) {
 	o.StreamMaxDuration = l.Duration("STREAM_MAX_DURATION", 35*time.Second)
 	o.SlotLease = l.Duration("SLOT_LEASE", 15*time.Second)
 	o.CancelPollInterval = l.Duration("CANCEL_POLL_INTERVAL", time.Second)
+	o.RoutingMode = l.String("ROUTING_MODE", worker.RoutingSlots)
+	rawWeights := l.String("SCORE_WEIGHTS", "1,1,1")
 	if o.PodName == "" {
 		l.Errorf("POD_NAME: empty and hostname unavailable")
 	}
 	if err := l.Err(); err != nil {
 		return s, err
 	}
+	w, err := worker.ParseScoreWeights(rawWeights)
+	if err != nil {
+		return s, err
+	}
+	o.ScoreWeights = w
 	backends, err := backend.ParseList(rawBackends, os.Getenv)
 	if err != nil {
 		return s, fmt.Errorf("BACKENDS: %w", err)
