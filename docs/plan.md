@@ -12,7 +12,7 @@
 | 1.5 | ~12-19 | 진짜 vLLM 을 모델 서버 PC 에서 연결(ADR-018), 폴백 경계 확인 | ③ 진짜 vLLM ④ 모의↔진짜를 같은 인터페이스로 |
 | 2 | ~12-30 | Prometheus·Grafana, KEDA 로 lag 기준 워커 확장(최대 12, ADR-016), k6 부하 시나리오와 결과 그래프·숫자, CPU HPA 가 안 맞는 근거 | ① 실제 부하 숫자(p95·처리량·거절률) ② 오토스케일 ⑤ 측정 설계 |
 | 3 | ~01-06 | GitHub Actions CI(테스트·이미지), Argo CD GitOps 자동 배포, 소개 README | ② CD ③ 진짜 vLLM ④ 하네스(모의↔진짜를 같은 인터페이스로) ⑥ 같은 입력에 대한 응답 형식 일관성 |
-| 여유 | ~01-13 | 밀린 것, 스트리밍 여부 재결정(ADR-006), 회고 | — |
+| 여유 | ~01-13 | vLLM 쪽 보강(ADR-035): 스트리밍(SSE) 지원과 TTFT 측정(ADR-036 ~ 052), 그 뒤 회고 | ③ vLLM 서빙(스트리밍 · 취소 · TTFT) ⑤ 테스트와 검증 설계 |
 
 ## 1단계 태스크
 
@@ -408,3 +408,164 @@ R2 설계 리뷰(끝남, ADR-028)
   4. 공개 규칙 검사: `grep -nE '192\.168|10\.[0-9]+\.|@|8080|9090|3000|9108|9109' README.md` 결과가 없거나 이유가 있는 줄뿐.
   5. mermaid 는 푸시 뒤 메인이 GitHub 화면에서 그려지는지 본다(`TODO(verify)`). 서브는 문법만 눈으로 점검.
 - **범위 밖:** 영어 README, 배지 모음, 그림 파일 만들기, architecture · ADR 고치기.
+
+## 여유 주간 — vLLM 보강: 스트리밍 (ADR-035 ~ 052, 리뷰: `docs/sessions/R3.md`)
+
+### 순서와 병렬
+
+```
+R3 설계 리뷰(끝남, ADR-040 ~ 052)
+  → {T16 전달 계약: queue · reply · slots · backend,  T17 모의 서버 SSE · openai}   (병렬: 패키지가 겹치지 않음)
+  → {T18 워커 스트리밍 · 취소,  T19 게이트웨이 SSE · 취소}                         (병렬: worker 와 gateway)
+  → T20 끝-끝 테스트 · k6 시나리오 · architecture 갱신
+  → V  스트리밍 측정 한 번(번호는 시작할 때 active.md 에서)
+```
+
+- **architecture.md 는 T20 이 한 번에 고친다.** T16 ~ T19 는 병렬이라 같은 파일을 고치면 부딪히므로, 각자 "바뀐 동작 · 새 설정 · 새 지표"를 보고에 표로 적는다(상시 규칙의 문서 갱신 의무를 이 단계에서만 T20 에 모은다). 코드 주석 · 테스트는 각자 쓴다.
+- 1단계 「공통 규칙」(테스트 Redis · 검증 범위 · 시간 · 외부 패키지 · 지표)을 그대로 따른다. 새 외부 패키지 없음, `go.mod` 를 건드리지 않는다.
+- 진짜 vLLM 에는 부하를 주지 않는다(ADR-018 · 035). 진짜 vLLM 으로는 메인이 마지막에 스트림 한 번만 연결 확인한다.
+
+### 전달 계약 (T16 이 만들고 T18 · T19 가 쓴다)
+
+| 무엇 | 키 · 필드 | 규칙 |
+| --- | --- | --- |
+| 작업 형식 버전 (ADR-049) | 스트림 필드 `v`(없으면 1), `stream`("1" 이면 스트리밍) | `queue.JobVersion = 2`. `Job.Version`, `Job.Stream` 을 더한다. 게이트웨이는 항상 2 로 넣는다 |
+| 응답 메시지 (ADR-037 · 040) | `replies:{파드}` 에 `RPUSH`, 분배기는 `BLPOP` | `reply.Reply` 에 `Kind`("" = 지금의 전체 응답, `chunk`, `end`, `abort`) · `Seq`(0 부터) · `Epoch`(= `Deliveries`) · `Chunk`(string, SSE `data:` 뒤의 내용 그대로) 를 더한다. 첫 조각(`Seq` 0)에 `Backend` · `Attempts` 를 싣는다. `abort` 는 `Chunk` 에 오류 JSON 을 싣는다 |
+| 스트림 마커 (ADR-041) | `stream:{요청 id}` = epoch, 만료 `REPLY_TTL` | `Seq` 0 조각과 같은 파이프라인으로 쓴다 |
+| 취소 키 (ADR-038 · 044 · 045) | `cancel:{요청 id}` = "1", 만료 `REQUEST_TIMEOUT + STREAM_MAX_DURATION` | 게이트웨이가 쓰고 워커가 읽는다 |
+| 첫 조각 전 실패 (ADR-046) | 전체 응답(`Kind` "") | 지금과 같은 상태 코드 + JSON 오류. 게이트웨이는 스트림 요청에도 JSON 으로 답한다 |
+| 첫 조각 뒤 실패 (ADR-052) | `abort` | 게이트웨이는 `data: {"error":{"message":"…","type":"upstream_error","code":"stream_interrupted"}}` 한 줄 뒤 `[DONE]` 없이 닫는다 |
+
+**게이트웨이 수신 규칙(`reply.StreamState`, 순수 로직):** 처음 받은 메시지의 epoch 를 기준으로 한다. 더 낮은 epoch 는 버린다(옛 워커). 더 높은 epoch 는 `abort` 만 받아들인다(회수한 워커가 마커를 보고 보낸 것). 같은 epoch 에서 `Seq` 가 기대값보다 작으면 중복이라 버리고, 크면 누락이라 `abort`(`stream_interrupted`)로 끝낸다.
+
+### T16 전달 계약 (`internal/{queue,reply,slots,backend}`)
+
+- **선행:** 없음(T17 과 병렬).
+- **목표:** 위 「전달 계약」을 코드로 만든다. 이 패키지들을 쓰는 워커 · 게이트웨이의 동작은 바꾸지 않는다(컴파일은 계속 되게).
+- **고칠 것:**
+  - `queue`: `Job.Version` · `Job.Stream` 과 인코딩(`v`, `stream`). `v` 가 없으면 1. 디코딩 실패로 버리는(`drop`) 규칙에 버전을 넣지 않는다(높은 버전은 정상 디코딩해 돌려주고 판단은 워커가 한다).
+  - `reply`:
+    - `Push` 를 `RPUSH` 로 바꾼다(ADR-040). 기존 테스트의 순서 기대가 있으면 고친다.
+    - `PushChunk(ctx, rdb, prefix, pod, r Reply, ttl)`: 일반 `Pipeline`(트랜잭션 아님)으로 `RPUSH` + `EXPIRE`, `Seq` 0 이면 마커 `SET stream:{id} epoch EX ttl` 도 같은 파이프라인에.
+    - `StreamStarted(ctx, rdb, prefix, id) (bool, error)`(마커 확인), `SetCancel(ctx, rdb, prefix, id, ttl)`, `Cancelled(ctx, rdb, prefix, id) (bool, error)`.
+    - 분배기: `RegisterStream(id, buf int) (<-chan Reply, func())`. 스트림 대기자는 `end` · `abort` · 전체 응답을 받을 때 등록을 푼다. 보내기는 논블로킹이며, 채널이 가득 차면 등록을 풀고 채널을 닫는다(보내는 쪽은 `Run` 고루틴 하나뿐이라 안전). 받는 쪽은 "끝 메시지 없이 닫힘"을 넘침으로 본다. 기존 `Register`(버퍼 1) 동작은 그대로.
+    - 지표: `llmgw_gateway_orphan_chunks_total`(대기자 없는 조각 · 끝 메시지), `llmgw_gateway_dispatcher_pops_total`(꺼낸 메시지 수, ADR-048), `llmgw_gateway_stream_overflow_total`. 기존 orphan 카운터는 전체 응답만 센다.
+    - `StreamState`: 위 수신 규칙. 결과는 `deliver` · `drop` · `abort` 셋 중 하나.
+  - `slots`: `Renew(ctx, name, token) (bool, error)` — 그 토큰이 아직 있을 때만 만료를 지금 + 임대 길이로 늘린다(없으면 false). 원자적으로(Lua 또는 `ZADD XX`).
+  - `backend`: `ChatStream(ctx, b, body) (*Stream, status int, errBody []byte, err error)`. 2xx 가 아니면 `Chat` 처럼 본문을 읽어 `errBody` 로 돌려주고, 2xx 면 `*Stream` 을 돌려준다. `Stream.Next() (data string, err error)` 는 SSE `data:` 줄 하나의 내용을 돌려주고, `[DONE]` 이면 `io.EOF`, `[DONE]` 없이 끝나면 `ErrStreamBroken`. 줄 길이 상한(예: 1MB) 을 넘으면 오류. `Close()` 는 본문을 닫는다. 요청 본문 · 헤더 · 모델 치환은 `Chat` 과 같다.
+- **건드리지 말 것:** `internal/{worker,gateway,mockllm,openai,e2e}`, `cmd/**`, `deploy/**`, `docs/architecture.md`.
+- **검증 조건 (`TEST_REDIS_ADDR` 필요):**
+  1. `go test -race ./internal/queue/... ./internal/reply/... ./internal/slots/... ./internal/backend/...` · `go vet` · `gofmt -l` 깨끗. 그리고 `go build ./...` 가 된다(쓰는 쪽이 깨지지 않음).
+  2. 순서: 같은 파드에 `PushChunk` 로 조각 5개 + `end` → 분배기가 `Seq` 0 ~ 4, `end` 순서로 넘긴다. `Push` 두 번 → 넣은 순서대로 나온다.
+  3. 마커: `Seq` 0 을 넣으면 `StreamStarted` true, `Seq` 1 만 넣으면 false. 만료가 걸려 있다(`TTL > 0`).
+  4. 분배기 넘침: 버퍼 2 인 스트림 대기자에 조각 5개 → 채널이 닫히고 넘침 카운터 1, 같은 파드의 다른 대기자(비스트리밍)는 막히지 않고 자기 응답을 받는다.
+  5. `StreamState` 표 테스트: 정상 순서 · 중복(`Seq` 작음) · 누락(`Seq` 큼) · 낮은 epoch · 높은 epoch 의 `chunk`(버림) · 높은 epoch 의 `abort`(받음).
+  6. `Renew`: 짧은 임대(수백 ms)로 Acquire → 주기적으로 Renew 하는 동안 다른 Acquire 가 그 슬롯을 못 가져감, Renew 를 멈추면 `Eventually` 가져감. Release 뒤 Renew 는 false.
+  7. `ChatStream`(httptest): 정상 SSE → `Next` 가 조각들 뒤 `io.EOF`. `[DONE]` 없이 닫힘 → `ErrStreamBroken`. 500 → `errBody` 와 상태. 빈 줄 · `:` 주석 줄은 건너뛴다.
+  8. 큐: `Stream` · `Version` 왕복. `v` 없는 옛 항목을 직접 `XADD` 해 읽으면 `Version` 1.
+- **범위 밖:** 워커 · 게이트웨이의 사용, 모의 서버, 문서.
+
+### T17 모의 서버 SSE · openai (`internal/{mockllm,openai}`)
+
+- **선행:** 없음(T16 과 병렬).
+- **목표:** `mockllm` 이 vLLM 처럼 SSE 로 답하고, 첫 조각 뒤 끊김 · 멈춤을 주입할 수 있다. `openai` 가 `stream: true` 를 받아들인다.
+- **고칠 것:**
+  - `openai`: 검증에서 `stream: true` 거절을 없앤다(`stream_options` 는 그대로 통과). 조각용 `RewriteModel(data []byte, model string) ([]byte, error)` — 최상위 `"model"` 값만 바꾸고, 조각마다 `map` 을 만들지 않는다(R3 13번). 조각 · 오류 이벤트 모양을 담는 타입(`ChatChunk` 등)이 필요하면 여기에 둔다.
+  - `mockllm`: `stream: true` 이면 `Content-Type: text/event-stream` 으로 ① 기본 지연 + 지터 뒤 role 조각(내용 없음) ② 토큰마다 `MOCK_PER_TOKEN_MS` 간격으로 내용 조각 ③ `finish_reason` 조각 ④ `stream_options.include_usage` 면 usage 조각 ⑤ `data: [DONE]`. 조각마다 `Flush`. 동시 한도 · `inflight` 는 스트림이 끝날 때까지 쥔다. 클라이언트가 끊으면 바로 멈추고 지금처럼 코드 499 로 센다. 대기는 기존 주입 가능한 `wait` 를 써 테스트가 결정적이게.
+  - 장애 주입 `PUT /admin/fault` 에 `stream_break_after`(N 번째 조각 뒤 연결을 끊음: `panic(http.ErrAbortHandler)`) · `stream_stall_after`(N 번째 조각 뒤 클라이언트가 끊을 때까지 멈춤)를 더한다(0 또는 없음 = 끔). `fail_rate` 는 첫 조각 전에만 작동한다.
+- **건드리지 말 것:** `internal/{queue,reply,slots,backend,worker,gateway,e2e}`, `cmd/**`, `deploy/**`, `docs/architecture.md`.
+- **검증 조건:**
+  1. `go test -race ./internal/mockllm/... ./internal/openai/...` · `go vet` · `gofmt -l` 깨끗.
+  2. 스트림 순서: role → 내용 N 개 → finish → (요청 시) usage → `[DONE]`. 내용을 이으면 비스트리밍 응답의 내용과 같다.
+  3. 시간(주입 대기): 첫 조각 전 대기 1번, 조각 사이 대기 N 번이 기록된다.
+  4. `stream_break_after=2` → 조각 2개 뒤 `[DONE]` 없이 연결이 끊긴다. `stream_stall_after=2` → 조각 2개 뒤 아무것도 안 오고, 클라이언트가 끊으면 핸들러가 끝나 `inflight` 가 0 이 된다.
+  5. 동시 한도 1 에서 스트림 하나가 도는 동안 두 번째 요청은 429.
+  6. `RewriteModel` 표 테스트: 최상위 `model` 만 바뀜(본문 안의 `"model"` 문자열은 그대로), `model` 없는 조각은 그대로, 깨진 JSON 은 오류.
+- **범위 밖:** 게이트웨이 · 워커, 문서.
+
+### T18 워커 스트리밍 · 취소 · 슬롯 갱신 (`internal/worker`, `cmd/worker`)
+
+- **선행:** T16 · T17 커밋.
+- **목표:** 워커가 스트림 작업을 조각 단위로 전달하고, 취소 · 워커 죽음 · 시간 제한을 ADR-041 ~ 045 대로 처리한다. 비스트리밍 동작은 취소와 슬롯 갱신 말고는 그대로.
+- **새 설정(시작 때 검증):** `STREAM_IDLE_TIMEOUT`(10s) · `STREAM_MAX_DURATION`(35s) · `SLOT_LEASE`(15s) · `CANCEL_POLL_INTERVAL`(1s). 검증: `SLOT_LEASE ≥ 2 × HEARTBEAT_INTERVAL`, `STREAM_MAX_DURATION + 5s ≤ SHUTDOWN_TIMEOUT`, `STREAM_IDLE_TIMEOUT < STREAM_MAX_DURATION`. 슬롯 임대는 이제 `ATTEMPT_TIMEOUT + 5s` 가 아니라 `SLOT_LEASE` 다.
+- **처리 순서:**
+  1. 읽은 작업의 `Version > queue.JobVersion` 이면 처리하지 않고 하트비트도 돌리지 않은 채 돌아간다(ADR-049). 결과 `unsupported_version`.
+  2. 바로 `Cancelled` 를 한 번 확인 → 있으면 `Done`, 결과 `cancelled`, `phase="queued"`.
+  3. `Stream` 이고 `Deliveries > 1` 이고 `StreamStarted` 면: 다시 생성하지 않고 `abort`(epoch = `Deliveries`)를 넣고 `Done`, 결과 `stream_broken`(ADR-041).
+  4. 작업마다 감시 고루틴: `CANCEL_POLL_INTERVAL` 마다 `Cancelled` → 있으면 작업 ctx 를 원인(`errCancelled`)과 함께 취소. 하트비트는 쥐고 있는 슬롯이 있으면 `Renew` 도 한다(ADR-043). 하트비트로 소유권을 잃은 취소(지금의 `abandoned`)와 구분한다.
+  5. 취소된 작업은 응답을 넣지 않고 슬롯을 돌려준 뒤 `Done`(XACK + XDEL). `abandoned` 처럼 남겨 두지 않는다. 회로에 실패로 세지 않는다.
+- **스트림 시도:** 후보 · 슬롯 · 폴백 루프는 지금과 같고 `Chat` 대신 `ChatStream` 을 부른다.
+  - 첫 조각까지: 시간 상한 `min(ATTEMPT_TIMEOUT, 마감까지 남은 시간)`. 이 구간의 실패 · 타임아웃만 지금처럼 폴백하고 회로 실패로 센다(마감 때문에 잘린 타임아웃은 지금처럼 빼고).
+  - 첫 조각을 받으면 폴백하지 않는다. 조각마다 `PushChunk`(`Seq` 0 에 `Backend` · `Attempts`, epoch = `Deliveries`). 조각 사이 `STREAM_IDLE_TIMEOUT`, 백엔드 호출 시작부터 `STREAM_MAX_DURATION` 상한. 작업 마감(`deadline_ms`)은 첫 조각 뒤에는 자르지 않는다(ADR-042).
+  - 끝: `io.EOF` → `end`. `ErrStreamBroken` · 읽기 오류 → `abort` + 회로 실패. 무소식 · 전체 상한 → `abort`, 회로 실패 아님. 취소 → 넣지 않음. 어느 경우든 슬롯을 돌려주고 `Done`.
+  - `PushChunk` 가 실패하면 그 스트림을 멈추고 작업을 남긴다(회수되면 3번 규칙으로 `abort`).
+- **지표:** `llmgw_worker_stream_ttft_seconds{backend}`(백엔드 호출 → 첫 조각, ADR-047, 버킷 0.05 ~ 30s) · `llmgw_worker_stream_chunks_total{backend}` · `llmgw_worker_stream_redis_pushes_total`(ADR-039) · `llmgw_worker_cancelled_total{phase}`(`queued` · `waiting`(첫 조각 전) · `streaming`) · `llmgw_worker_jobs_total{outcome}` 에 `cancelled` · `stream_broken` · `unsupported_version` 추가.
+- **건드리지 말 것:** `internal/{queue,reply,slots,backend,mockllm,openai,gateway,e2e}`(T16 · T17 의 API 가 모자라면 고치지 말고 보고), `deploy/**`, `docs/architecture.md`.
+- **검증 조건 (`TEST_REDIS_ADDR` 필요, 백엔드는 `mockllm` 을 httptest 로 띄움):**
+  1. `go test -race ./internal/worker/... ./cmd/worker/...` · `go vet` · `gofmt -l` 깨끗.
+  2. 정상 스트림: 응답 List 에 `Seq` 0 ~ N 조각 + `end`, 마커가 생김, 작업 `Done`, 슬롯 0.
+  3. 첫 조각 전 폴백: 1등급 `fail_rate=1` → 2등급으로 스트림, `Attempts` 2.
+  4. 첫 조각 뒤 끊김(`stream_break_after=2`): 조각 2개 + `abort`, 폴백 없음, 회로 실패 +1.
+  5. 무소식(`stream_stall_after=2`, 짧은 `STREAM_IDLE_TIMEOUT`): `abort`, 회로 실패 0, 슬롯 0.
+  6. 취소 세 구간: 큐에서(작업을 넣기 전에 취소 키) · 첫 조각 전(긴 기본 지연) · 스트리밍 중 — 각각 `CANCEL_POLL_INTERVAL` 몇 번 안에 백엔드 요청이 끝나고(`mockllm` inflight 0), 슬롯 0, 작업 `Done`, `cancelled_total{phase}` +1, 회로 실패 0.
+  7. 비스트리밍 취소: 처리 중 취소 키 → 응답 없이 `Done`, 결과 `cancelled`.
+  8. 워커 죽음: 마커를 미리 둔 작업을 `Deliveries` 2 로 회수하게 해 → 백엔드를 부르지 않고 `abort`(epoch 2) + `Done`.
+  9. 슬롯 갱신: 짧은 `SLOT_LEASE` 보다 긴 스트림 동안 그 백엔드의 슬롯 수가 줄지 않는다(다른 Acquire 가 한도를 넘지 못함).
+  10. 높은 버전 작업은 처리되지 않고 PEL 에 남는다.
+  11. 기존 워커 테스트 회귀 없음.
+- **범위 밖:** 게이트웨이, 묶어 보내기(ADR-039), 문서.
+
+### T19 게이트웨이 SSE · 취소 (`internal/gateway`, `cmd/gateway`, `deploy/base/gateway.yaml`)
+
+- **선행:** T16 · T17 커밋(T18 과 병렬).
+- **목표:** 게이트웨이가 `stream: true` 를 받아 SSE 로 흘려보내고, 응답을 끝까지 받지 못하고 나가면 취소 키를 남긴다(스트리밍 · 비스트리밍 모두).
+- **고칠 것:**
+  - `statusWriter` 에 `Unwrap() http.ResponseWriter`(R3 3번). 스트림 핸들러는 `http.NewResponseController` 로 `Flush` · `SetWriteDeadline` 을 쓴다.
+  - 작업은 항상 `Version` 2, 스트림이면 `Stream` true 로 넣는다.
+  - 스트림 요청: `RegisterStream(id, 256)`. 첫 메시지까지는 지금처럼 `REQUEST_TIMEOUT` 마감 · 504.
+    - 첫 메시지가 전체 응답이면 지금처럼 상태 코드 + JSON 으로 답한다. (옛 워커가 스트림 작업을 처리해 200 전체 응답이 오면 본문을 그대로 `text/event-stream` 으로 쓴다 — ADR-049 의 한 번뿐인 섞임.)
+    - 첫 메시지가 조각이면 `200`, `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-LLMGW-Backend` · `X-LLMGW-Attempts` 를 쓰고 `data: <RewriteModel 한 조각>\n\n` 뒤 `Flush`.
+    - 이후 `StreamState` 로 거른다. 조각 사이 `STREAM_IDLE_TIMEOUT`(10s) · 전체 `STREAM_MAX_DURATION + 5s` 를 넘거나, 쓰기 마감(`SetWriteDeadline`, 조각마다 10s)을 넘거나, 채널이 끝 메시지 없이 닫히면(넘침) 오류 줄을 쓰고 닫는다. `end` → `data: [DONE]\n\n`. `abort` → 그 오류 줄을 쓰고 `[DONE]` 없이 닫는다.
+  - 취소: 핸들러가 끝 메시지(전체 응답 · `end` · `abort`)를 받지 못하고 나가면 `defer` 로 `SetCancel` 을 `context.WithoutCancel` + 1s 타임아웃으로 보낸다(클라이언트 끊김 · 504 · 쓰기 오류 · 넘침 · 무소식). 만료 `REQUEST_TIMEOUT + STREAM_MAX_DURATION`.
+  - 새 설정: `STREAM_IDLE_TIMEOUT`(10s) · `STREAM_MAX_DURATION`(35s). 종료 상한을 `REQUEST_TIMEOUT + STREAM_MAX_DURATION + 5s` 로 바꾸고, `deploy/base/gateway.yaml` 의 `terminationGracePeriodSeconds` 를 그에 `SHUTDOWN_DELAY` 와 여유를 더한 값(기본값이면 110)으로, 두 Deployment 의 환경변수도 맞춘다(ADR-042 의 따름 변경: 게이트웨이는 첫 조각까지 + 스트림 전체를 쥔다).
+  - 지표: `llmgw_gateway_stream_ttft_seconds`(요청 받음 → 첫 조각 `Flush`, ADR-047) · `llmgw_gateway_stream_inter_chunk_seconds` · `llmgw_gateway_stream_duration_seconds` · `llmgw_gateway_streams_total{result}`(`done` · `upstream_error` · `client_cancel` · `timeout` · `idle_timeout` · `overflow`) · `llmgw_gateway_stream_chunks_total` · `llmgw_gateway_cancels_sent_total`. 버킷은 스트림 시간 제한에 맞춘다.
+- **건드리지 말 것:** `internal/{queue,reply,slots,backend,mockllm,openai,worker,e2e}`(API 가 모자라면 보고), `deploy/` 의 다른 파일, `docs/architecture.md`.
+- **검증 조건 (`TEST_REDIS_ADDR` 필요, 워커 대신 테스트가 응답 List 에 메시지를 직접 넣는다):**
+  1. `go test -race ./internal/gateway/... ./cmd/gateway/...` · `go vet` · `gofmt -l` 깨끗. `kubectl kustomize deploy/overlays/local` 오류 없음.
+  2. 정상: 조각 3개 + `end` → 클라이언트가 헤더 `text/event-stream` · `X-LLMGW-Backend`, `data:` 3줄 + `[DONE]` 을 순서대로 받고, 조각마다 바로 받는다(다음 조각을 넣기 전에 앞 조각이 클라이언트에 도착 — `Flush` 확인). `model` 이 `MODEL_NAME` 으로 바뀜.
+  3. 첫 조각 전 실패(전체 응답 429 · 502) → 같은 상태 코드 + JSON.
+  4. `abort` → 오류 줄 뒤 `[DONE]` 없이 끝남, `streams_total{result="upstream_error"}`.
+  5. 무소식(짧은 `STREAM_IDLE_TIMEOUT`) → 오류 줄로 닫히고 취소 키가 생김.
+  6. 클라이언트 끊김(스트림 · 비스트리밍 각각) → 취소 키가 `Eventually` 생기고 만료가 걸려 있음.
+  7. 중복 `Seq` · 낮은 epoch 조각은 버려지고, 높은 epoch `abort` 는 받아들여진다.
+  8. 기존 게이트웨이 테스트 회귀 없음.
+- **범위 밖:** 워커, 끝-끝 테스트, 문서.
+
+### T20 끝-끝 테스트 · k6 시나리오 · architecture 갱신 (`internal/e2e`, `deploy/loadtest/k6`, `docs/architecture.md`, `README.md` 의 해당 줄)
+
+- **선행:** T18 · T19 커밋.
+- **목표:** 프로세스 안에서 게이트웨이 · 워커 · 모의 서버를 함께 돌려 스트리밍 전체를 확인하고, 부하 시나리오를 더하고, 문서를 한 번에 맞춘다.
+- **고칠 것:**
+  - `internal/e2e`: 아래 검증 2 ~ 7 의 테스트.
+  - `deploy/loadtest/k6/scenarios.js`: 시나리오 `stream`(요청 본문 `stream: true`). 판정은 `http_req_waiting`(= TTFT, ADR-051) · `http_req_receiving` · 본문 `data:` 줄 수 · `[DONE]` 이 있는 비율. 도착률 · VU 는 스트림 길이에 맞게 다시 계산해 주석으로 남긴다. 기존 시나리오는 그대로.
+  - `docs/architecture.md`: §2 · §2.1(스트림 응답 · 오류 표 · 헤더), §3(작업 필드 · 버전 · 처리 순서 · 취소 · 마커), §4(조각 · `RPUSH` · 넘침 · 수신 규칙), §5(임대 · 갱신, `// yagni:` 문구 교체), §6(첫 조각 기준 폴백 · 회로), §7(모의 SSE · 새 장애 주입), §8(새 설정), §9(새 지표), §10(게이트웨이 종료 유예), §14(한계: 큐에서 취소된 작업의 XLEN(ADR-050) · 게이트웨이 파드가 죽으면 워커는 스트림 상한까지 생성 · 이번 한 번의 섞인 버전 배포(ADR-049)). T16 ~ T19 보고의 표를 근거로 쓴다.
+  - `README.md`: "스트리밍 미지원" 같은 문장이 있으면 지금 동작에 맞게 한두 줄만 고친다(숫자 · 구조는 그대로).
+- **건드리지 말 것:** `internal/` 의 e2e 밖 코드(문제가 보이면 보고), `deploy/` 의 k6 밖, `docs/decisions.md`.
+- **검증 조건:**
+  1. `go vet ./...` · `go test -race ./...`(`TEST_REDIS_ADDR` 있을 때) 깨끗.
+  2. 끝-끝 정상: 실제 HTTP 클라이언트로 스트림 → 조각 순서 · `[DONE]` · 내용이 비스트리밍 응답과 같음.
+  3. 끝-끝 폴백: 1등급 실패 → 2등급으로 스트림, 헤더 `X-LLMGW-Attempts: 2`.
+  4. 끝-끝 끊김: `stream_break_after` → 클라이언트가 오류 줄을 받고 `[DONE]` 없음.
+  5. 끝-끝 취소: 클라이언트가 스트림 도중 연결을 끊음 → 2초 안에 모의 서버 inflight 0, 슬롯 0, 작업 `Done`.
+  6. 끝-끝 워커 죽음: 스트리밍 중인 워커의 ctx 를 끊어(하트비트 멈춤) 회수되게 함 → 클라이언트가 오류 줄로 끝나고 조각 중복이 없음.
+  7. 비스트리밍 회귀: 기존 e2e 그대로 통과.
+  8. `node --check` 가 없으면 k6 이미지로 `k6 inspect deploy/loadtest/k6/scenarios.js` 가 오류 없음(보고에 명령).
+  9. architecture 의 새 설정 · 지표 이름이 코드와 같다 — `grep` 으로 대조한 목록.
+- **범위 밖:** 클러스터 측정(V), 묶어 보내기 · `BLMPOP`(측정 뒤).
+
+### V 스트리밍 측정 한 번 (클러스터, 모의 백엔드만)
+
+- **선행:** T20 커밋과 푸시(CI 이미지). 메인이 시작 직전에 클러스터를 켜도 되는지 사용자에게 묻는다.
+- **목표:** KEDA 구성에서 `stream` 시나리오를 한 번 돌려 TTFT(게이트웨이 · 워커) · 조각 간격 · 취소 없음 · Redis 명령 수 · 분배기 처리량을 숫자로 남긴다. ADR-039 · 048 의 "측정 뒤 결정" 에 답할 숫자다.
+- **보고할 숫자:** k6 `http_req_waiting` p50/p95, 게이트웨이 · 워커 TTFT p50/p95 와 그 차이, 조각 간격 p95, `streams_total` 결과별, `stream_redis_pushes_total` 의 초당 값, `dispatcher_pops_total` 의 초당 값, Redis CPU, 워커 수 변화.
+- **끝나면:** 앱 · 관측 · KEDA 를 내린다(상시 규칙 9). 진짜 vLLM 은 이 측정에 쓰지 않는다.
