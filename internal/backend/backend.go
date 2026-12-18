@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Backend is one OpenAI-compatible server.
@@ -30,6 +31,22 @@ type Backend struct {
 	ModelEnv       string `json:"model_env,omitempty"`
 	Tier           int    `json:"tier"`
 	MaxConcurrency int    `json:"max_concurrency"`
+	// MetricsInterval overrides the collector's scrape interval for this
+	// backend (Go duration string). Workers and the gateway ignore it; it is
+	// here so they accept the shared BACKENDS value.
+	MetricsInterval string `json:"metrics_interval,omitempty"`
+}
+
+// ScrapeInterval returns the backend's metrics_interval, or def when unset.
+func (b Backend) ScrapeInterval(def time.Duration) time.Duration {
+	if b.MetricsInterval == "" {
+		return def
+	}
+	d, err := time.ParseDuration(b.MetricsInterval)
+	if err != nil || d <= 0 {
+		return def // ParseList rejects such values; def only guards hand-built structs
+	}
+	return d
 }
 
 var nameRE = regexp.MustCompile(`^[a-z0-9-]+$`)
@@ -82,6 +99,11 @@ func ParseList(raw string, getenv func(string) string) ([]Backend, error) {
 		}
 		if b.MaxConcurrency < 1 {
 			fail("max_concurrency must be >= 1")
+		}
+		if b.MetricsInterval != "" {
+			if d, err := time.ParseDuration(b.MetricsInterval); err != nil || d <= 0 {
+				fail("metrics_interval must be a positive Go duration") // never echo the value
+			}
 		}
 		switch {
 		case b.URL != "" && b.URLEnv != "":
@@ -233,12 +255,18 @@ func newChatRequest(ctx context.Context, b Backend, body []byte) (*http.Request,
 }
 
 // doError strips the URL (which names the address) from a transport error.
-func doError(b Backend, err error) error {
+func doError(b Backend, err error) error { return RequestError(b.Name, err) }
+
+// RequestError wraps a transport error of a call to backend name so that its
+// text carries only the backend name: the URL (an address) and the underlying
+// error text are dropped from Error() but the cause stays reachable through
+// Unwrap for errors.Is / errors.As.
+func RequestError(name string, err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		err = ue.Err
 	}
-	return &requestError{backend: b.Name, cause: err}
+	return &requestError{backend: name, cause: err}
 }
 
 // ErrStreamBroken means the stream ended or failed before its [DONE] line.

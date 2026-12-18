@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -160,5 +161,36 @@ func TestChatDeadlineIsTimeout(t *testing.T) {
 	_, _, err := NewClient(nil).Chat(ctx, Backend{Name: "a", URL: srv.URL, Model: "m"}, []byte(`{}`))
 	if Classify(0, err) != Timeout {
 		t.Fatalf("classify(%v) = %v", err, Classify(0, err))
+	}
+}
+
+func TestParseListMetricsInterval(t *testing.T) {
+	ok := `[{"name":"a","url":"http://x:1","model":"m","tier":1,"max_concurrency":2,"metrics_interval":"5s"}]`
+	list, err := ParseList(ok, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := list[0].ScrapeInterval(time.Second); got != 5*time.Second {
+		t.Fatalf("interval = %v", got)
+	}
+	if got := (Backend{}).ScrapeInterval(time.Second); got != time.Second {
+		t.Fatalf("default = %v", got)
+	}
+	for _, v := range []string{`"abc"`, `"-1s"`, `"0s"`} {
+		bad := `[{"name":"a","url":"http://x:1","model":"m","tier":1,"max_concurrency":2,"metrics_interval":` + v + `}]`
+		if _, err := ParseList(bad, func(string) string { return "" }); err == nil {
+			t.Fatalf("%s accepted", v)
+		}
+	}
+}
+
+func TestRequestErrorHidesURL(t *testing.T) {
+	cause := errors.New("boom")
+	err := RequestError("mock-a", &url.Error{Op: "Get", URL: "http://SECRET-HOST-1/metrics", Err: cause})
+	if strings.Contains(err.Error(), "SECRET") || !strings.Contains(err.Error(), "mock-a") {
+		t.Fatalf("error text = %q", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatal("cause not reachable")
 	}
 }
