@@ -16,6 +16,4 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| T21 | 모의 서버 대기열 · vLLM 지표 | `internal/mockllm`, `cmd/mockllm` | 2026-12-18 |
-| T22 | 수집기 | `cmd/collector`, `internal/collector`, `internal/slots/store.*`, `internal/backend` | 2026-12-18 |
-| T23 | 점수 선택 · 워커 설정 | `internal/slots/{acquire.lua,slots.go,slots_test.go}`, `internal/worker`, `cmd/worker` | 2026-12-18 |
+| (없음) | | | |
