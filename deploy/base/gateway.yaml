@@ -11,7 +11,8 @@ spec:
     metadata:
       labels: {app: gateway}
     spec:
-      terminationGracePeriodSeconds: 75
+      # SHUTDOWN_DELAY 5 + (REQUEST_TIMEOUT 60 + STREAM_MAX_DURATION 35 + 5) + margin 5
+      terminationGracePeriodSeconds: 110
       securityContext:
         runAsNonRoot: true
         seccompProfile: {type: RuntimeDefault}
@@ -27,6 +28,8 @@ spec:
             - {name: LISTEN_ADDR, value: ":8000"}
             - {name: MAX_QUEUE, value: "200"}
             - {name: REQUEST_TIMEOUT, value: "60s"}
+            - {name: STREAM_IDLE_TIMEOUT, value: "10s"}
+            - {name: STREAM_MAX_DURATION, value: "35s"}
             - {name: SHUTDOWN_DELAY, value: "5s"}
           ports:
             - {name: http, containerPort: 8000}

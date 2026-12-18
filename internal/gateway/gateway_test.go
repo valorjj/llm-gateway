@@ -50,6 +50,7 @@ func newEnv(t *testing.T, startDisp bool, opts ...envOpt) *env {
 	for _, o := range opts {
 		o(&cfg)
 	}
+	cfg.KeyPrefix = prefix
 	gwRdb := redis.NewClient(&redis.Options{
 		Addr:     rdb.Options().Addr,
 		PoolSize: 8,
@@ -58,6 +59,7 @@ func newEnv(t *testing.T, startDisp bool, opts ...envOpt) *env {
 		},
 	})
 	t.Cleanup(func() { gwRdb.Close() }) //nolint:errcheck // double close is fine in tests
+	cfg.Redis = gwRdb
 	reg := prometheus.NewRegistry()
 	disp := reply.NewDispatcher(gwRdb, prefix, cfg.PodName, reg)
 	q := queue.New(gwRdb, prefix)
@@ -249,7 +251,6 @@ func TestClientErrors(t *testing.T) {
 	}{
 		{"bad json", `{`, 400, "invalid_request_error"},
 		{"no messages", `{"model":"` + testModel + `"}`, 400, "invalid_request_error"},
-		{"stream", `{"model":"` + testModel + `","stream":true,"messages":[{"role":"user","content":"x"}]}`, 400, "invalid_request_error"},
 		{"unknown model", `{"model":"other","messages":[{"role":"user","content":"x"}]}`, 404, "model_not_found"},
 		{"too large", chatBody(strings.Repeat("x", 5000)), 413, "invalid_request_error"},
 	}

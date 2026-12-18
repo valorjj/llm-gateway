@@ -20,6 +20,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/valorjj/llm-gateway/internal/openai"
 	"github.com/valorjj/llm-gateway/internal/queue"
@@ -33,7 +34,22 @@ type Config struct {
 	MaxQueue       int64
 	RequestTimeout time.Duration
 	MaxBodyBytes   int64
+	// StreamIdleTimeout is the longest silence between two stream messages;
+	// StreamMaxDuration bounds a whole stream (the gateway allows 5s more than
+	// the worker). Zero means the defaults (10s, 35s).
+	StreamIdleTimeout time.Duration
+	StreamMaxDuration time.Duration
+
+	// Redis and KeyPrefix are what SetCancel writes the cancel key with (not
+	// environment settings; cmd/gateway fills them in).
+	Redis     redis.Cmdable
+	KeyPrefix string
 }
+
+const (
+	defaultStreamIdle = 10 * time.Second
+	defaultStreamMax  = 35 * time.Second
+)
 
 // statusClientClosed is only a metrics label: nginx's 499 for "client went away".
 const statusClientClosed = 499
@@ -53,14 +69,23 @@ type Gateway struct {
 	duration *prometheus.HistogramVec
 	rejected prometheus.Counter
 	inflight prometheus.Gauge
+
+	sm          streamMetrics
+	streamGrace time.Duration
 }
 
 // New builds a Gateway. reg registers the gateway metrics and is served on
 // /metrics. The dispatcher must be created with the same Registry so the orphan
 // counter is exposed too; run it with Serve (or Dispatcher.Run).
 func New(cfg Config, q *queue.Queue, disp *reply.Dispatcher, reg *prometheus.Registry, log *slog.Logger) *Gateway {
+	if cfg.StreamIdleTimeout <= 0 {
+		cfg.StreamIdleTimeout = defaultStreamIdle
+	}
+	if cfg.StreamMaxDuration <= 0 {
+		cfg.StreamMaxDuration = defaultStreamMax
+	}
 	g := &Gateway{
-		cfg: cfg, q: q, disp: disp, gatherer: reg, log: log, now: time.Now,
+		cfg: cfg, q: q, disp: disp, gatherer: reg, log: log, now: time.Now, streamGrace: defaultStreamGrace,
 		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "llmgw_gateway_requests_total", Help: "Chat requests by HTTP status code (499 = client went away).",
 		}, []string{"code"}),
@@ -78,7 +103,9 @@ func New(cfg Config, q *queue.Queue, disp *reply.Dispatcher, reg *prometheus.Reg
 	statsErrs := prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "llmgw_queue_stats_errors_total", Help: "Scrapes where the queue lag/pending could not be read.",
 	})
+	g.sm = newStreamMetrics(cfg)
 	reg.MustRegister(g.requests, g.duration, g.rejected, g.inflight, statsErrs, newQueueCollector(q, statsErrs))
+	g.sm.register(reg)
 	return g
 }
 
@@ -125,6 +152,9 @@ func (s *statusWriter) WriteHeader(c int) {
 	}
 	s.ResponseWriter.WriteHeader(c)
 }
+
+// Unwrap lets http.NewResponseController reach Flush and SetWriteDeadline.
+func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func (s *statusWriter) Write(b []byte) (int, error) {
 	if s.code == 0 {
@@ -210,13 +240,6 @@ func (g *Gateway) serveChat(w *statusWriter, r *http.Request, start time.Time) {
 		}
 		return
 	}
-	// TODO(T19): remove once the gateway streams (plan.md T19). openai.Validate
-	// accepts stream=true since T17; until then the gateway keeps rejecting it.
-	if req.Stream {
-		openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", "stream=true is not supported yet")
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.RequestTimeout)
 	defer cancel()
 	deadline := start.Add(g.cfg.RequestTimeout)
@@ -234,26 +257,75 @@ func (g *Gateway) serveChat(w *statusWriter, r *http.Request, start time.Time) {
 	}
 
 	// Register before XADD so a fast reply cannot arrive before its waiter exists.
-	ch, unregister := g.disp.Register(jobID)
+	var ch <-chan reply.Reply
+	var unregister func()
+	if req.Stream {
+		ch, unregister = g.disp.RegisterStream(jobID, streamBuffer)
+	} else {
+		ch, unregister = g.disp.Register(jobID)
+	}
 	defer unregister()
 	err = g.q.Enqueue(ctx, queue.Job{
+		Version: queue.JobVersion, Stream: req.Stream,
 		ID: jobID, ReplyTo: g.cfg.PodName, DeadlineMS: deadline.UnixMilli(), EnqueuedMS: g.now().UnixMilli(), Body: body,
 	})
 	if err != nil {
 		g.redisFailed(w, r, log, err)
 		return
 	}
+	// From here a worker may be running the job. Unless a terminal message
+	// (complete response, end, abort) reaches us, tell workers nobody waits.
+	finished := false
+	defer func() {
+		if !finished {
+			g.sendCancel(jobID, log)
+		}
+	}()
 
 	select {
-	case rep := <-ch:
-		g.writeReply(w, rep)
+	case rep, ok := <-ch:
+		switch {
+		case !ok:
+			// Closed without a message: cannot happen for the first message
+			// (buffer 256), handled for completeness.
+			g.sm.streams.WithLabelValues("overflow").Inc()
+			openai.WriteError(w, http.StatusBadGateway, "upstream_error", "stream interrupted")
+		case rep.Kind == reply.KindFull:
+			finished = true
+			if req.Stream {
+				g.writeFullForStream(w, rep)
+			} else {
+				g.writeReply(w, rep)
+			}
+		default:
+			finished = g.relayStream(w, r, log, ch, rep, start)
+		}
 	case <-ctx.Done():
 		if r.Context().Err() != nil {
 			log.Info("client went away")
+			if req.Stream {
+				g.sm.streams.WithLabelValues("client_cancel").Inc()
+			}
 			return
+		}
+		if req.Stream {
+			g.sm.streams.WithLabelValues("timeout").Inc()
 		}
 		openai.WriteError(w, http.StatusGatewayTimeout, "timeout", "request deadline exceeded")
 	}
+}
+
+// sendCancel leaves the cancel key for workers. It must outlive the request
+// context (the client is usually gone), so it detaches and bounds itself.
+func (g *Gateway) sendCancel(jobID string, log *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), time.Second)
+	defer cancel()
+	ttl := g.cfg.RequestTimeout + g.cfg.StreamMaxDuration
+	if err := reply.SetCancel(ctx, g.cfg.Redis, g.cfg.KeyPrefix, jobID, ttl); err != nil {
+		log.Warn("cannot set cancel key", "err", err)
+		return
+	}
+	g.sm.cancels.Inc()
 }
 
 func (g *Gateway) redisFailed(w *statusWriter, r *http.Request, log *slog.Logger, err error) {

@@ -50,6 +50,9 @@ func load() (settings, error) {
 		MaxQueue:       int64(l.Int("MAX_QUEUE", 200)),
 		RequestTimeout: l.Duration("REQUEST_TIMEOUT", 60*time.Second),
 		MaxBodyBytes:   int64(l.Int("MAX_BODY_BYTES", 1048576)),
+
+		StreamIdleTimeout: l.Duration("STREAM_IDLE_TIMEOUT", 10*time.Second),
+		StreamMaxDuration: l.Duration("STREAM_MAX_DURATION", 35*time.Second),
 	}
 	if s.gw.PodName == "" {
 		l.Errorf("POD_NAME: empty and hostname unavailable")
@@ -62,6 +65,12 @@ func load() (settings, error) {
 	}
 	if s.gw.MaxBodyBytes < 1 {
 		l.Errorf("MAX_BODY_BYTES: must be >= 1")
+	}
+	if s.gw.StreamIdleTimeout <= 0 {
+		l.Errorf("STREAM_IDLE_TIMEOUT: must be > 0")
+	}
+	if s.gw.StreamMaxDuration <= s.gw.StreamIdleTimeout {
+		l.Errorf("STREAM_MAX_DURATION: must be > STREAM_IDLE_TIMEOUT")
 	}
 	if s.shutdownDelay < 0 {
 		l.Errorf("SHUTDOWN_DELAY: must be >= 0")
@@ -93,6 +102,7 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	reg.MustRegister(gateway.NewRedisPoolCollector(rdb))
+	s.gw.Redis, s.gw.KeyPrefix = rdb, keyPrefix
 	disp := reply.NewDispatcher(rdb, keyPrefix, s.gw.PodName, reg)
 	g := gateway.New(s.gw, queue.New(rdb, keyPrefix), disp, reg, log)
 
@@ -103,6 +113,8 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	log.Info("listening", "addr", s.listenAddr, "pod", s.gw.PodName)
-	// In-flight requests may need up to REQUEST_TIMEOUT; add slack for writing replies.
-	return g.Serve(ctx, ln, s.shutdownDelay, s.gw.RequestTimeout+5*time.Second)
+	// An in-flight request may wait REQUEST_TIMEOUT for its first message and
+	// then stream for up to STREAM_MAX_DURATION (+5s the gateway allows over the
+	// worker); add slack for writing the last bytes.
+	return g.Serve(ctx, ln, s.shutdownDelay, s.gw.RequestTimeout+s.gw.StreamMaxDuration+5*time.Second)
 }
