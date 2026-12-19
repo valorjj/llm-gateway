@@ -19,7 +19,7 @@ generatorOptions:
 images:
   - name: llm-gateway
     newName: ghcr.io/valorjj/llm-gateway
-    newTag: e95e54bb3eb8a295de454158baca8235f59d77b6
+    newTag: f0843164cf1c9413045124f0f20cb4d65a30294b
 patches:
   - patch: |-
       apiVersion: apps/v1
