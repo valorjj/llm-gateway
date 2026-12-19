@@ -1,10 +1,58 @@
-# Argo CD 가 동기화하는 오버레이(§16.2). 모의 서버 구성(local) 위에 이미지만 GHCR 로 바꾼다.
+# Argo CD 가 동기화하는 운영 오버레이(모델 서버 PC 의 k3s, architecture §17, ADR-069 ~ 086).
+# 백엔드는 진짜 vLLM 하나뿐이다. 모의 서버 · 수집기 · KEDA 는 붙이지 않는다.
+# 주소 · 서빙 이름은 Secret llm-gateway-vllm(키 VLLM_URL, VLLM_MODEL)에서 온다. scripts/prod.sh secret 이 .env 로 만든다.
 # newTag 는 CI 의 bump 잡이 커밋 SHA 로 덮어쓴다(ADR-032). 손으로 고치지 않는다.
+# images: 에는 llm-gateway 하나만 둔다 — newTag 줄이 정확히 하나라는 것이 bump 잡의 가정이다(ADR-084).
+# (redis 태그는 deploy/base/redis.yaml 의 image: 에 직접 고정했다.)
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
+namespace: llm-gateway
 resources:
-  - ../local
+  - ../../base
+  - metrics-services.yaml
+configMapGenerator:
+  - name: worker-backends
+    files:
+      - backends.json
+generatorOptions:
+  disableNameSuffixHash: true
 images:
   - name: llm-gateway
     newName: ghcr.io/valorjj/llm-gateway
     newTag: e95e54bb3eb8a295de454158baca8235f59d77b6
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: gateway}
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: gateway
+                env:
+                  - name: MODEL_NAME
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_MODEL}
+                  - {name: MAX_QUEUE, value: "16"}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: worker}
+      spec:
+        replicas: 1
+        template:
+          spec:
+            containers:
+              - name: worker
+                env:
+                  - {name: WORKER_CONCURRENCY, value: "8"}
+                  # TODO(verify): 임시값. V6 에서 weather-chat 의 vLLM 호출 p99 를 보고 메인이 고정한다(ADR-082).
+                  - {name: ATTEMPT_TIMEOUT, value: "7s"}
+                  - name: VLLM_URL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_URL}
+                  - name: VLLM_MODEL
+                    valueFrom:
+                      secretKeyRef: {name: llm-gateway-vllm, key: VLLM_MODEL}

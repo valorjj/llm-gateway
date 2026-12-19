@@ -1,0 +1,3 @@
+[
+  {"name": "vllm", "url_env": "VLLM_URL", "model_env": "VLLM_MODEL", "tier": 1, "max_concurrency": 8}
+]

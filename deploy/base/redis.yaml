@@ -5,6 +5,8 @@ metadata:
   labels: {app: redis}
 spec:
   replicas: 1
+  # 저장하지 않는 Redis 라 새 파드가 먼저 뜨는 롤링 동안 두 개가 겹치지 않게 한다(ADR-085).
+  strategy: {type: Recreate}
   selector:
     matchLabels: {app: redis}
   template:
@@ -18,7 +20,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: redis
-          image: redis:7-alpine
+          image: redis:7.4.12-alpine
           args: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
           ports:
             - {name: redis, containerPort: 6379}

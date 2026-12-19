@@ -421,6 +421,7 @@ deploy/
 | Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
 | Mac (`scripts/loadtest.sh` 판정 때만, 잠깐) | **19190** | Prometheus port-forward (손으로 연 19090 과 겹치지 않게) |
 | Mac (port-forward 때만) | **18443** | Argo CD 웹 UI (3단계, §16). 파드 안은 443 |
+| 모델 서버 PC (k3s ServiceLB, WSL · tailnet) | **18000** · **18002** · **18003** | gateway API / gateway 지표(→ 파드 8002) / worker 지표(→ 파드 8001). weather-chat Prometheus 가 18002 · 18003 을 긁는다(§17) |
 | 파드 안 | 8000 · 8002 · 8001 · 6379 | gateway API·mockllm / gateway 지표(`metrics`, ADR-079) / worker·collector 지표(collector 는 자기 파드 안 8001, 워커와 같은 번호지만 다른 파드) / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
@@ -668,7 +669,7 @@ flowchart LR
 - `scripts/argocd.sh up | down | ui`: `up` 은 설치 → 준비 대기 → Application 적용. `down` 은 Application · `llm-gateway` 네임스페이스 → `argocd` 네임스페이스 → CRD · ClusterRole 순으로 지운다. `ui` 는 18443 port-forward 와 초기 admin 비밀번호를 얻는 명령만 안내한다(값은 출력하지 않음). 확인할 때만 켠다. 켜 둔 Argo CD 파드 메모리 합계는 약 250 ~ 320Mi(T15 두 번 측정).
 - **로컬 배포와 같이 쓰지 않는다:** Argo CD 가 켜져 있으면 `selfHeal` 이 `deploy-local.sh` 의 변경을 되돌린다. 부하 측정 · vLLM 연결 때는 `argocd.sh down` 뒤에 `deploy-local.sh` 를 쓴다.
 
-## 17. 운영: 모델 서버 PC 의 WSL k3s 와 weather-chat 연결 (ADR-069 ~ 086, R5 반영 — 명세 전)
+## 17. 운영: 모델 서버 PC 의 WSL k3s 와 weather-chat 연결 (ADR-069 ~ 086, R5 반영 · T28 매니페스트 · 스크립트 완료)
 
 **한 줄:** 모델 서버 PC 의 WSL 안 k3s 단일 노드에 게이트웨이를 상시로 두고, vLLM 을 쓰는 클라이언트가 이 입구를 지난다. 첫 연결은 weather-chat 제보뿐이고, 실험 · 점검 스크립트와 요청 우선순위는 뒤로 미룬다(ADR-081). Mac 한 대는 개발 · 부하 측정용으로 남는다(ADR-072). **이 절이 운영의 기준이고, §16 의 Argo CD 내용은 Mac 시연 기록이다.**
 
@@ -706,5 +707,22 @@ weather-chat 제보 워커 (자기 큐 · 동시 8 · 대기 16 초과 폴백 ·
 5. 지표 포트를 weather-chat Prometheus(컨테이너)에서 긁힘.
 6. 재부팅 직후 vLLM 로딩 중 WSL `used` 최고값 기록 — 스왑에 닿으면 20GB(ADR-086). 재부팅 뒤 회로가 열렸다가 vLLM 이 뜨면 닫히는지.
 7. 연결 전 · 후 weather-chat 의 vLLM 호출 시간 비교(게이트웨이가 더하는 지연).
+
+**설치 절차 (모델 서버 PC 의 WSL, T28 — 실제 설치는 V6):**
+1. **메모리:** `.wslconfig` 의 `memory` 를 확인한다(기본은 윈도우 메모리의 절반). 기준은 16GB 로 시작하고, 재부팅 직후 vLLM 로딩 피크가 스왑에 닿으면 20GB(ADR-086). 바꾼 뒤 `wsl --shutdown`.
+2. **k3s 설치(버전 고정):** `K3S_VERSION` 은 설치 시점에 <https://github.com/k3s-io/k3s/releases> 에서 stable 을 골라 이 절에 적어 두고 그대로 재현한다. `TODO(verify)`: 아래 플래그 이름은 V6 에서 `k3s server --help` 로 확인한다.
+   ```bash
+   curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$K3S_VERSION" sh -s - server \
+     --disable traefik --disable metrics-server --disable local-storage --disable-helm-controller \
+     --write-kubeconfig-mode 600
+   ```
+   ServiceLB 는 켜 둔 채다(18000 · 18002 · 18003 을 WSL 로 연다, ADR-079). `/etc/rancher/k3s/k3s.yaml` 은 root 전용이므로, 쓰는 사용자의 `~/.kube/config` 로 복사해 소유자를 바꾸고(`chmod 600`) 컨텍스트 이름(기본 `default`)을 `kubectl config get-contexts` 로 확인한다. 스크립트는 `KCTX`(기본 `default`)로 컨텍스트를 받는다.
+3. **저장소와 `.env`:** 저장소를 받고 `.env` 에 `VLLM_URL` · `VLLM_MODEL` 을 둔다(키 이름은 `.env.example`). vLLM 주소는 "같은 WSL 의 지금 바인딩"으로 닿아야 한다(ADR-080).
+4. **Secret:** `bash scripts/prod.sh secret` (네임스페이스 생성 포함, 값 출력 없음).
+5. **도달 확인:** `bash scripts/prod.sh reach` → `vLLM /v1/models HTTP 200` 이어야 한다. 아니면 멈추고 보고한다(ADR-080 의 대안은 메인이 명세).
+6. **Argo CD:** `KCTX=default bash scripts/argocd.sh up` — 공식 install.yaml 에 dex · notifications · applicationset 을 0 으로 한 패치를 얹고 `deploy/argocd/application.yaml` 을 적용한다. 이후 main 푸시 = 운영 반영(ADR-084). 운영 PC 에서 `argocd.sh down` 은 앱 네임스페이스까지 지우므로 쓰지 않는다.
+7. **확인:** `KCTX=default bash scripts/prod.sh check` — 파드 gateway · worker · redis 각 1, Argo `Synced/Healthy`. Secret 을 바꾼 뒤에는 `prod.sh secret` → `prod.sh restart`.
+
+운영 오버레이(`deploy/overlays/gitops`)의 이미지는 `ghcr.io/…/llm-gateway` 하나이고, `newTag` 줄이 정확히 하나라는 것이 CI bump 잡의 가정이다(ADR-084). Redis 는 `deploy/base/redis.yaml` 의 `image:` 에 `7.4.12-alpine` 으로 고정했고 `strategy: Recreate` 다. `ATTEMPT_TIMEOUT` 7s 는 임시값이며 V6 에서 p99 를 보고 고정한다(ADR-082, `TODO(verify)`).
 
 **뒤로 미룬 것:** 요청 우선순위 · 클라이언트 식별 · 실험 스크립트 이전(ADR-081) · 상관 키(weather-chat 이 `X-Request-Id` 를 보내도 워커 로그의 `request_id` 는 job id — R5 지적 11) · 토큰 인증(ADR-079).

@@ -1,5 +1,5 @@
 # Argo CD 공식 install.yaml(v3.6.7, 원본 그대로) 위에 메모리를 아끼는 패치만 얹는다(ADR-033).
-# dex(SSO)와 notifications 는 쓰지 않으므로 replicas 0. 원본 파일은 고치지 않는다.
+# dex(SSO) · notifications · applicationset 은 쓰지 않으므로 replicas 0(ADR-086). 원본 파일은 고치지 않는다.
 # 출처: https://raw.githubusercontent.com/argoproj/argo-cd/v3.6.7/manifests/install.yaml
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
@@ -11,5 +11,8 @@ patches:
     patch: |-
       - {op: add, path: /spec/replicas, value: 0}
   - target: {kind: Deployment, name: argocd-notifications-controller}
+    patch: |-
+      - {op: add, path: /spec/replicas, value: 0}
+  - target: {kind: Deployment, name: argocd-applicationset-controller}
     patch: |-
       - {op: add, path: /spec/replicas, value: 0}
