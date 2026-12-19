@@ -458,3 +458,8 @@
 - **결정(사용자):** `deploy/base/mock.yaml` 을 `deploy/components/mock-backends` 로 옮긴다. base 는 gateway · worker · redis 만 남는다. local · vllm · load* 오버레이는 이 컴포넌트를 붙인다. 운영(gitops)은 base 위에 진짜 vLLM 하나짜리 `backends.json` 과 Secret 주입을 둔다(`../local` 상속을 끊는다). 검증 조건: 변경 전 · 후 `kubectl kustomize` 출력이 local · vllm · load · load-fixed12 · load-hpa · load-keda · load-score · load-score-slots 모두 같다(V3 ~ V5 재현성).
 - **이유:** 운영 구성이 "있는 것을 지운 결과"가 아니라 "필요한 것만 쌓은 결과"가 되어 읽기 쉽고, 모의 서버가 바뀌어도 운영이 영향을 받지 않는다. 수집기 · KEDA 와 같은 컴포넌트 방식(ADR-065)과도 맞는다.
 - **버린 대안:** gitops 에서 `$patch: delete` 6개 — 변경은 작지만 오버레이가 얽히고 base 의 모의 서버가 바뀔 때마다 같이 고쳐야 한다.
+
+### ADR-084: main 푸시가 곧 운영 배포다 — 게이트는 푸시 승인과 CI 테스트 (2026-12-19, 사용자, R5 지적 8)
+- **결정(사용자):** main 에 푸시된 커밋은 CI(test → image → bump) → Argo CD 로 운영에 자동 반영된다. 따로 승격 단계를 두지 않는다. 게이트는 둘이다: ① 푸시는 사용자의 "네" 뒤에만 한다(CLAUDE.md 규칙 7) ② CI 전체 테스트가 깨지면 태그가 바뀌지 않는다. 길게 걸리는 실험 코드는 브랜치에서 하고 main 에 바로 올리지 않는다. CI bump 는 gitops 오버레이의 `newTag` 줄이 정확히 하나라고 가정하므로, 운영 오버레이에 다른 이미지(예: redis)의 태그를 `images:` 로 넣지 않는다(태그 고정은 매니페스트의 `image:` 에 직접).
+- **이유:** 이 프로젝트가 채우려던 자동 배포(CD)를 운영에서 그대로 보인다. 푸시 승인이 이미 사람의 게이트라 승격 단계를 더하면 같은 확인을 두 번 하게 된다.
+- **버린 대안:** 수동 승격(태그 · 수동 워크플로) — 운영이 더 안전하지만 CI · 문서를 바꾸고 단계가 하나 늘어 "자동"이 약해진다.
