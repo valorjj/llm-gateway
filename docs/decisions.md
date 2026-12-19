@@ -471,3 +471,8 @@
   3. 운영의 백업 대상은 `.env` 와 k3s 설정뿐이다. 게이트웨이 상태는 백업하지 않는다.
 - **이유:** Redis 의 상태는 수 초짜리 요청뿐이라, 살려 내도 이미 8초 예산이 지나 버려질 요청이다. Secret 은 두 값뿐이라 도구(Sealed Secrets 등)는 컨트롤러와 키 백업만 늘린다(YAGNI).
 - **버린 대안:** Redis 저장(AOF + PVC) — 큐를 살리지만 얻는 것이 거의 없고 디스크 · 구성요소가 는다. Secret 관리 도구 — GitOps 로 완결되지만 상시 컨트롤러와 키 백업이 새로 생긴다.
+
+### ADR-086: 운영 메모리 — 안 쓰는 구성요소를 끄고, 로딩 피크를 재서 모자라면 WSL 20GB (2026-12-19, 사용자, R5 지적 10)
+- **결정(사용자):** k3s 는 traefik · metrics-server · local-path-provisioner · helm-controller 를 끄고 설치한다(HPA · PVC · Ingress · Helm 을 쓰지 않음, ServiceLB 는 ADR-079 때문에 켠다). Argo CD 는 `applicationset-controller` 를 0 으로(지금 dex · notifications 0 에 더해), `argocd-server`(UI)는 상시로 둔다. 운영 검증 조건에 "재부팅 직후 vLLM 로딩 중 WSL `used` 최고값"을 넣고, 16GB 상한에서 스왑에 닿으면 `.wslconfig` 를 20GB 로 올린다(호스트 32GB).
+- **이유:** ADR-071 의 6 ~ 7GB 는 정상 상태 값이고, weather-chat 문서의 vLLM 로딩 피크(최대 9.3GB)를 더하면 재부팅 직후 13 ~ 14GB 까지 갈 수 있다(R5). 쓰지 않는 것을 먼저 끄고 실측으로 정하면 Windows 쪽 여유를 불필요하게 줄이지 않는다.
+- **버린 대안:** 지금 20GB — 간단하지만 필요한지 모른 채 Windows 여유를 12GB 로 줄인다. Argo UI 도 평소 0 — 더 아끼지만 볼 때마다 한 단계가 더 들고 "상시 CD"를 보여 주는 화면이 사라진다.
