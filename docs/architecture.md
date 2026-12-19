@@ -665,3 +665,37 @@ flowchart LR
 - `deploy/addons/argocd/`: 공식 `install.yaml` v3.6.7 원본(`v3.6.7.yaml`) + `kustomization.yaml`(namespace `argocd`, dex · notifications `replicas: 0` 패치). CRD 가 커서 `server-side apply` 로 적용한다.
 - `scripts/argocd.sh up | down | ui`: `up` 은 설치 → 준비 대기 → Application 적용. `down` 은 Application · `llm-gateway` 네임스페이스 → `argocd` 네임스페이스 → CRD · ClusterRole 순으로 지운다. `ui` 는 18443 port-forward 와 초기 admin 비밀번호를 얻는 명령만 안내한다(값은 출력하지 않음). 확인할 때만 켠다. 켜 둔 Argo CD 파드 메모리 합계는 약 250 ~ 320Mi(T15 두 번 측정).
 - **로컬 배포와 같이 쓰지 않는다:** Argo CD 가 켜져 있으면 `selfHeal` 이 `deploy-local.sh` 의 변경을 되돌린다. 부하 측정 · vLLM 연결 때는 `argocd.sh down` 뒤에 `deploy-local.sh` 를 쓴다.
+
+## 17. 운영: 모델 서버 PC 의 WSL k3s 와 weather-chat 연결 (ADR-069 ~ 076, 설계 초안 — R5 리뷰 전)
+
+**한 줄:** 모델 서버 PC 의 WSL 안 k3s 단일 노드에 게이트웨이를 상시로 두고, vLLM 을 쓰는 모든 클라이언트(weather-chat 제보 · 실험 · 점검 스크립트)가 이 입구를 지난다. Mac 한 대는 개발 · 부하 측정용으로 남는다.
+
+```
+weather-chat 제보 워커 ─┐  (자기 큐 · 동시 8 · 대기 16 초과 폴백 · 8초 제한, 그대로)
+실험 · 점검 스크립트 ───┤
+                        ▼ localhost:18000 (k3s ServiceLB)
+             gateway 1 → Redis → worker 1(동시 8) → vLLM(같은 WSL, systemd)
+                        ▲
+ weather-chat Prometheus · Grafana 한 벌이 gateway · worker /metrics 와 vLLM /metrics 를 긁는다
+```
+
+| 항목 | Mac 한 대 (지금) | 모델 서버 PC 운영 (§17) | 근거 |
+| --- | --- | --- | --- |
+| k8s | OrbStack 내장 | WSL 안 k3s(traefik 끔, ServiceLB · local-path 사용) | ADR-071 |
+| 배포 | `deploy-local.sh`, Argo CD 는 필요할 때만 | Argo CD 상시, `deploy/overlays/gitops` 동기화 | ADR-075 |
+| 백엔드 | 모의 3대 (+ vllm 구성에서 진짜 vLLM) | 진짜 vLLM 하나, 계층 1, `max_concurrency` 8 | ADR-069 · 074 |
+| 파드 | KEDA 1 ~ 12 등 구성별 | gateway 1 · worker 1(`WORKER_CONCURRENCY` 8) · redis 1, 수집기 없음 | ADR-076 |
+| 관측 | `deploy/monitoring`(측정 때만) | weather-chat 것 한 벌 | ADR-073 |
+| 부하 테스트 | 여기서 | 하지 않음 | ADR-072 · 018 |
+
+**gitops 오버레이(운영 구성)의 내용 — 명세에서 확정:**
+- 모의 서버 Deployment · Service 를 빼고 `worker-backends` 를 vLLM 하나로 바꾼다(주소 · 서빙 이름은 Secret `llm-gateway-vllm`, 지금 vllm 구성과 같은 키). Secret 은 운영 PC 의 `.env` 로 손으로 만든다. Argo CD 는 git 에 없는 Secret 을 관리하지 않으므로 `prune` 이 지우지 않는다(§16 의 "진짜 vLLM 은 Argo CD 로 배포하지 않는다"를 이 방식으로 바꾼다).
+- gateway · worker replicas 1. 워커 `ROUTING_MODE` 는 기본 `slots`(ADR-070, 백엔드가 하나라 차이 없음).
+- 지표: gateway 는 API 와 같은 포트(18000)의 `/metrics`, worker 는 지표 전용 Service 를 하나 더 열어 바깥 Prometheus 가 긁는다(포트는 §11 표에 추가). 파드가 하나씩이라 Service 로 긁어도 정확하다(ADR-076).
+- 이미지는 CI 가 올린 GHCR 태그(amd64 포함 다중 아키텍처, T14).
+
+**요청 하나의 길:** weather-chat 의 `VLLM_BASE_URL` 이 기능 플래그로 게이트웨이를 가리키면, 제보 분석 요청(비스트림 · `response_format` json_schema · `max_tokens` 400)이 게이트웨이 큐를 지나 vLLM 으로 간다. 게이트웨이는 `model` 만 공개 이름으로 바꾸고 다른 필드는 그대로 넘긴다(`rewriteModel`). weather-chat 이 8초에 포기하고 연결을 닫으면 게이트웨이가 취소 키를 남기고 워커가 vLLM 요청을 닫는다(§5, 비스트림 포함) — 포기한 요청에 GPU 를 계속 쓰지 않는다. 게이트웨이가 실패(연결 실패 · 429 · 503)하면 weather-chat 은 vLLM 으로 바로 가는 길로 폴백한다(그 저장소의 작업).
+
+**아직 정하지 않은 것(다음 결정):** 요청(클라이언트) 우선순위 — 제보를 스크립트보다 먼저(ADR-074, 지금은 백엔드 계층만 있음).
+
+**검증할 것(`TODO(verify)`, 운영 PC 에서):** k3s 파드에서 vLLM 주소(같은 WSL 의 vLLM 이 듣는 주소)로 닿는가 · `response_format` 요청이 게이트웨이를 지나 200 · 8초 포기 시 `cancelled_total` 이 오르고 vLLM 쪽 요청이 끝나는가 · Argo CD 상시 + k3s + 게이트웨이를 더한 WSL 메모리(예상 합계 6 ~ 7GB, ADR-071).
