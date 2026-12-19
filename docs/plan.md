@@ -681,10 +681,57 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 ### 메인 — 진짜 vLLM 지표 읽힘 확인 (ADR-058 · 066)
 `deploy-local.sh vllm` 뒤 채팅 요청 없이: 수집기 `/metrics` 의 `llmgw_collector_scrapes_total{backend="vllm",result="ok"}` 가 5초마다 오르고, Redis `HGETALL llmgw:load:vllm` 에 다섯 필드(값은 길이 · 형식만 보고), `PTTL` ≤ 15000. 끝나면 앱을 내린다.
 
-## 다음 — weather-chat 연결 (ADR-069, 윤곽)
-1. **V5** 비교 측정과 메인의 진짜 vLLM 지표 읽힘 확인(위 절) → architecture §15.8 · progress 기록.
-2. **푸시**(사용자 승인 뒤).
-3. **이전:** 게이트웨이를 모델 서버 PC 의 WSL k3s 로(설계 architecture §17, ADR-071 ~ 086, 리뷰 `docs/sessions/R5.md`). weather-chat 이전은 그 저장소가 한다.
-4. **연결:** weather-chat 의 vLLM 주소를 기능 플래그로 게이트웨이로 바꾼다(바로 가는 길은 폴백). weather-chat 쪽 변경은 그 저장소의 세션이 한다.
-5. **관측:** 실제 트래픽의 TTFT · 대기 · 거절 · 폴백 숫자를 기록하고 블로그에 쓴다.
-세부 명세는 각 결정을 받은 뒤 쓴다.
+## 운영 전환 — 모델 서버 PC 의 WSL k3s 와 weather-chat 연결 (설계 architecture §17, ADR-069 ~ 086, 리뷰 `docs/sessions/R5.md`)
+
+**순서:** T26 · T27 병렬(파일 안 겹침) → 메인 재검증 · 커밋 → T28 → 메인 재검증 · 커밋 → 푸시(사용자 승인) → **V6**(모델 서버 PC 의 세션) → weather-chat 연결(그 저장소의 세션: 플래그 · 마감 헤더) → **V7**(연결 뒤 숫자). 요청 우선순위 · 스크립트 이전은 범위 밖(ADR-081).
+
+**공통 규칙:** CLAUDE.md 를 따른다. 테스트는 `TEST_REDIS_ADDR=localhost:16379`(`scripts/test-redis.sh up`)로 SKIP 0 을 확인한다. Mac 의 기존 구성(local · vllm · load*)의 동작은 바꾸지 않는다(V3 ~ V5 재현성). 비밀값(vLLM 주소 · 서빙 이름)은 출력 · 로그 · 문서 · 테스트에 남기지 않는다. weather-chat 저장소는 읽기만 한다.
+
+### T26 게이트웨이: 지표 전용 포트 · 마감 헤더 (ADR-079 · 081)
+- **목표:** 게이트웨이 `/metrics` 를 API 와 다른 리스너로 옮기고, 클라이언트 마감 헤더를 작업 마감에 반영한다.
+- **고칠 것:** `internal/gateway/`(+ 테스트), `cmd/gateway/main.go`, `deploy/base/gateway.yaml`(컨테이너 포트 `metrics` 8002 추가), `deploy/monitoring/config/prometheus.yml`(스크랩 대상 정리), `docs/architecture.md`(게이트웨이 설정 표 · §11 포트 · §15 스크랩 문장).
+- **건드리지 말 것:** `deploy/base/kustomization.yaml` · `mock.yaml` · `deploy/overlays/**` · `deploy/components/**`(T27), 워커 · 수집기 코드.
+- **동작:**
+  1. 새 env `METRICS_ADDR`(기본 `:8002`). `/metrics` 는 이 리스너에서만 답하고 API 리스너(`LISTEN_ADDR`)의 `/metrics` 는 404. 두 리스너는 같은 종료 순서(§10)를 따르되 지표 리스너는 API 가 다 닫힌 뒤 닫는다. 시작할 때 두 주소가 같으면 설정 오류로 바로 끝낸다.
+  2. 헤더 `X-Request-Timeout-Ms`(정수 밀리초): 1 이상이면 실효 제한 = `min(REQUEST_TIMEOUT, 헤더)` 로 요청 ctx 와 작업 `DeadlineMS` 를 모두 잡는다. 없거나 정수가 아니거나 ≤ 0 이면 무시하고 `REQUEST_TIMEOUT`. 취소 키 TTL 은 그대로. 스트림 요청도 같은 규칙(스트림 최대 길이는 따로).
+  3. 지표: 헤더로 줄어든 요청 수 `llmgw_gateway_client_deadline_total{applied="yes|ignored"}`(헤더가 있을 때만 셈, 라벨 두 값).
+- **Prometheus:** gateway 는 `metrics` 포트만, mock 은 `http`, worker · collector 는 `metrics` 를 긁게 relabel 을 고친다(gateway 의 `http` 를 긁어 404 대상이 생기지 않게).
+- **검증:**
+  - `gofmt -l .` 빈 출력, `go vet ./...` 통과.
+  - `go test -race ./internal/gateway/... ./internal/e2e/...` 통과 · SKIP 0. 표 주도 테스트로 다음을 고정한다: API 리스너 `/metrics` 404 · 지표 리스너 200, 헤더 없음 / `3000` / `0` / `-5` / `abc` / `999999`(→ 60s 로 고정) 각각의 `DeadlineMS`, 주소 중복 시 설정 오류. 헤더가 짧은 요청이 그 시간 뒤 504(주입한 시계, `time.Sleep` 없음).
+  - `scripts/deploy-local.sh local` → `kubectl --context orbstack -n llm-gateway port-forward deploy/gateway 18802:8002` 의 `/metrics` 200 · `localhost:18000/metrics` 404 · chat 200. `scripts/monitoring.sh up` 뒤 Prometheus `up{job="llm-gateway"}` 가 모두 1(내려간 대상 0). 끝나면 모두 내린다.
+- **범위 밖:** 운영 오버레이 · Service(T28), 상관 키 · 클라이언트 라벨(뒤로 미룸).
+
+### T27 모의 서버를 컴포넌트로 (ADR-083)
+- **목표:** `deploy/base/mock.yaml` 을 `deploy/components/mock-backends/` 로 옮기고, 모의 서버를 쓰는 오버레이가 이 컴포넌트를 붙인다. **렌더 결과는 바뀌지 않는다.**
+- **고칠 것:** `deploy/base/kustomization.yaml`, `deploy/base/mock.yaml`(이동), `deploy/components/mock-backends/`(새로), `deploy/overlays/{local,vllm,load,load-fixed12,load-hpa,load-keda,load-score,load-score-slots}/kustomization.yaml` 중 필요한 것(대개 `local` 하나 — 나머지가 `local` 을 상속하면 그대로). `docs/architecture.md` 는 고치지 않는다(T26 과 겹침) — §10 트리 · 설명에 바꿀 문장을 보고에 적으면 메인이 반영한다.
+- **건드리지 말 것:** `deploy/base/gateway.yaml`(T26), `deploy/overlays/gitops`(T28 — 이번엔 `../local` 상속 그대로라 렌더 동일), 코드.
+- **검증:** 바꾸기 전 `kubectl kustomize deploy/overlays/<o>` 출력을 스크래치에 저장하고, 바꾼 뒤 9개(위 8개 + gitops) 모두 `diff` 가 비어 있다. `kubectl kustomize deploy/base` 에 mock 이 없다. `bash -n scripts/*.sh`.
+- **범위 밖:** 모의 서버 설정 변경.
+
+### T28 운영 오버레이 · 스크립트 · 설치 절차 (ADR-075 ~ 077 · 079 · 081 ~ 086) — T26 · T27 커밋 뒤
+- **목표:** `deploy/overlays/gitops` 를 운영 구성으로 바꾸고, 운영 PC 에서 쓸 스크립트와 절차를 만든다.
+- **고칠 것:** `deploy/overlays/gitops/`(kustomization · `backends.json` 새로), `deploy/base/redis.yaml`(`strategy: Recreate`, 이미지 태그를 지금 쓰는 7.x 의 정확한 버전으로 고정), `deploy/addons/argocd/kustomization.yaml`(`argocd-applicationset-controller` replicas 0), `scripts/prod.sh`(새로), `scripts/argocd.sh`(컨텍스트를 인자/환경변수로, 기본 `orbstack` 유지), `docs/architecture.md` §17(설치 절차 · 포트) · §11 · §16 필요한 곳.
+- **운영 구성(gitops):** `../../base` 위에 —
+  - `worker-backends`: vLLM 하나(`url_env` VLLM_URL · `model_env` VLLM_MODEL, tier 1, `max_concurrency` 8, `metrics_interval` 없음).
+  - gateway: replicas 1, `MODEL_NAME` ← Secret `llm-gateway-vllm` 키 `VLLM_MODEL`, `MAX_QUEUE` 16.
+  - worker: replicas 1, `WORKER_CONCURRENCY` 8, Secret 의 `VLLM_URL` · `VLLM_MODEL`, `ATTEMPT_TIMEOUT` **7s 임시값**(주석 `TODO(verify)`: V6 에서 weather-chat 의 vLLM 호출 p99 를 보고 메인이 고정, ADR-082). `ROUTING_MODE` 는 넣지 않는다(기본 slots).
+  - Service: `gateway`(18000, base 그대로), `gateway-metrics` LoadBalancer 18002 → 8002, `worker-metrics` LoadBalancer 18003 → 8001. §11 포트 표에 "모델 서버 PC" 행으로 추가.
+  - 이미지: `images:` 항목은 `llm-gateway` 하나만(`newTag` 줄 정확히 하나 — CI bump 가정, ADR-084).
+  - 수집기 · KEDA · 모의 서버 없음.
+- **`scripts/prod.sh`:** `secret` — `.env` 의 `VLLM_URL` · `VLLM_MODEL` 로 네임스페이스(없으면 생성)와 Secret 을 만든다(값 출력 · 명령줄 인자 금지, `deploy-local.sh` 방식). `restart` — gateway · worker `rollout restart`. `check` — 파드 · Service · Argo 상태 요약(값 출력 없음). `reach` — 일회용 파드(`curlimages/curl` 버전 고정, 끝나면 삭제)로 Secret 의 주소 `/v1/models` HTTP 코드만 출력(ADR-080 첫 검증). 컨텍스트는 env `KCTX`(기본 `default` — k3s 의 기본 이름). **네임스페이스를 지우는 명령은 넣지 않는다**(ADR-085).
+- **설치 절차(§17 에 글로):** k3s 설치 명령(`--disable traefik,metrics-server,local-storage --disable-helm-controller`, 버전 고정) · kubeconfig 권한 · `prod.sh secret` → `prod.sh reach` → `argocd.sh up`(컨텍스트 지정) → `prod.sh check`. `.wslconfig` 메모리 확인 · 20GB 기준(ADR-086).
+- **검증 (Mac):**
+  - `kubectl kustomize deploy/overlays/gitops`: Deployment 는 gateway · worker · redis 뿐(모의 · 수집기 없음), 이미지 `ghcr.io/...` 하나 · `newTag` 줄 1개, Service 3개 포트 18000 · 18002 · 18003, gateway env 에 `MODEL_NAME` secretKeyRef. `kubectl --context orbstack apply --dry-run=server -k deploy/overlays/gitops` 통과(네임스페이스 먼저).
+  - 다른 8개 오버레이 렌더는 T27 기준선과 비교해 **redis 의 strategy · 이미지 태그만** 다르다.
+  - 끝-끝(임시, 커밋하지 않음): 스크래치 디렉터리에 gitops 를 상속하고 이미지만 `llm-gateway:dev` 로 바꾼 오버레이 + 같은 네임스페이스의 임시 모의 서버(`fake-vllm`, mockllm 이미지)를 만든다. 가짜 값으로 Secret 을 만들어(`VLLM_URL=http://fake-vllm:8000`, `VLLM_MODEL=fake-served`) 배포한 뒤: `model: "fake-served"` + `response_format` 이 든 chat 200, `model: "llmgw-default"` 는 404, 헤더 `X-Request-Timeout-Ms: 3000` 이 붙은 요청의 동작, `localhost:18002/metrics` · `localhost:18003/metrics` 200, `bash scripts/prod.sh check` 동작(KCTX=orbstack). 끝나면 네임스페이스를 지운다(Mac 이라 괜찮음).
+  - `bash -n scripts/*.sh`, `go test` 는 코드 변경이 없으면 생략.
+- **범위 밖:** 실제 k3s 설치 · 운영 배포(V6), weather-chat 변경.
+
+### V6 운영 PC 에서 올리기와 확인 (모델 서버 PC 의 WSL 에서 도는 세션) — 푸시 뒤
+- 사용자가 모델 서버 PC 의 WSL 에 이 저장소를 받고 새 세션을 연다. 순서는 §17 설치 절차.
+- **보고할 숫자:** ① `prod.sh reach` 코드(200 이 아니면 멈추고 보고 → ADR-080 대안은 메인이 명세) ② Argo `Synced/Healthy` · 파드 수 ③ 게이트웨이 경유 `response_format` 요청 1건 200, `requests_total{code="404"}` 0 ④ weather-chat Prometheus 컨테이너에서 18002 · 18003 긁힘 ⑤ k3s · Argo · 앱을 올린 뒤 WSL `free -h`, 재부팅 직후 vLLM 로딩 중 `used` 최고값 ⑥ weather-chat 에 쌓인 vLLM 호출 시간 p50 · p95 · p99(→ ADR-082 값).
+- 진짜 vLLM 에는 확인용 요청 몇 건만(ADR-018).
+
+### V7 연결 뒤 (weather-chat 이 플래그 · 마감 헤더를 켠 뒤)
+- 8초 포기 → `cancelled_total` 증가와 vLLM `num_requests_running` 감소 시간, 연결 전 · 후 제보 처리 시간 비교, 하루 동안 코드별 요청 수(502 · 504 · 429 · 404 · 499). 숫자를 architecture §17 과 progress 에 적는다.
