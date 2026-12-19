@@ -6,4 +6,3 @@ resources:
   - redis.yaml
   - gateway.yaml
   - worker.yaml
-  - mock.yaml

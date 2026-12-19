@@ -3,6 +3,9 @@ kind: Kustomization
 namespace: llm-gateway
 resources:
   - ../../base
+# 모의 서버 3대(ADR-083). 운영 오버레이는 이것을 붙이지 않는다.
+components:
+  - ../../components/mock-backends
 configMapGenerator:
   - name: worker-backends
     files:

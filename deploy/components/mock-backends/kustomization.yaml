@@ -1,0 +1,6 @@
+# 모의 vLLM 서버 3대(ADR-083). base 에서 뺐다 — 운영(진짜 vLLM 하나)에는 붙이지 않는다.
+# 리소스의 namespace 는 붙이는 쪽 오버레이가 지정한다. 지연 · 슬롯 값은 오버레이가 패치로 바꾼다.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - mock.yaml
