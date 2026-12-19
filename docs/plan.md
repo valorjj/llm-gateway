@@ -684,7 +684,7 @@ R3 설계 리뷰(끝남, ADR-040 ~ 052)
 ## 다음 — weather-chat 연결 (ADR-069, 윤곽)
 1. **V5** 비교 측정과 메인의 진짜 vLLM 지표 읽힘 확인(위 절) → architecture §15.8 · progress 기록.
 2. **푸시**(사용자 승인 뒤).
-3. **이전:** weather-chat 과 게이트웨이를 모델 서버 PC 의 WSL 로. 먼저 정할 것: WSL 의 k8s 종류 · 메모리 나누기(규칙 9 변경).
+3. **이전:** 게이트웨이를 모델 서버 PC 의 WSL k3s 로(설계 architecture §17, ADR-071 ~ 086, 리뷰 `docs/sessions/R5.md`). weather-chat 이전은 그 저장소가 한다.
 4. **연결:** weather-chat 의 vLLM 주소를 기능 플래그로 게이트웨이로 바꾼다(바로 가는 길은 폴백). weather-chat 쪽 변경은 그 저장소의 세션이 한다.
 5. **관측:** 실제 트래픽의 TTFT · 대기 · 거절 · 폴백 숫자를 기록하고 블로그에 쓴다.
 세부 명세는 각 결정을 받은 뒤 쓴다.
