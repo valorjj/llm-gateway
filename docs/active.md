@@ -16,4 +16,4 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| T28 | 운영 오버레이 · 스크립트 · 설치 절차 | deploy/overlays/gitops · deploy/base/redis.yaml · deploy/addons/argocd · scripts/prod.sh · scripts/argocd.sh · docs/architecture.md | 2026-12-19 |
+| (없음) | | | |
