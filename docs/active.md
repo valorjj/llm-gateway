@@ -5,7 +5,7 @@
 
 | 머리글자 | 목적 | 다음 번호 |
 | --- | --- | --- |
-| T | 구현 | T28 |
+| T | 구현 | T29 |
 | R | 독립 리뷰 | R6 |
 | S | 조사 | S2 |
 | V | 검증 | V6 |
@@ -16,4 +16,4 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| (없음) | | | |
+| T28 | 운영 오버레이 · 스크립트 · 설치 절차 | deploy/overlays/gitops · deploy/base/redis.yaml · deploy/addons/argocd · scripts/prod.sh · scripts/argocd.sh · docs/architecture.md | 2026-12-19 |
