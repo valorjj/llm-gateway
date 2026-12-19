@@ -69,6 +69,7 @@ type Gateway struct {
 	duration *prometheus.HistogramVec
 	rejected prometheus.Counter
 	inflight prometheus.Gauge
+	deadline *prometheus.CounterVec
 
 	sm          streamMetrics
 	streamGrace time.Duration
@@ -99,25 +100,62 @@ func New(cfg Config, q *queue.Queue, disp *reply.Dispatcher, reg *prometheus.Reg
 		inflight: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "llmgw_gateway_inflight", Help: "Chat requests currently waiting for a reply.",
 		}),
+		deadline: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "llmgw_gateway_client_deadline_total",
+			Help: "Requests carrying X-Request-Timeout-Ms: applied=yes when it shortened the deadline, ignored otherwise (invalid, <= 0, or not shorter).",
+		}, []string{"applied"}),
 	}
+	g.deadline.WithLabelValues("yes")
+	g.deadline.WithLabelValues("ignored")
 	statsErrs := prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "llmgw_queue_stats_errors_total", Help: "Scrapes where the queue lag/pending could not be read.",
 	})
 	g.sm = newStreamMetrics(cfg)
-	reg.MustRegister(g.requests, g.duration, g.rejected, g.inflight, statsErrs, newQueueCollector(q, statsErrs))
+	reg.MustRegister(g.requests, g.duration, g.rejected, g.inflight, g.deadline, statsErrs, newQueueCollector(q, statsErrs))
 	g.sm.register(reg)
 	return g
 }
 
-// Handler returns the HTTP handler.
+// Handler returns the API handler. It does not serve /metrics (ADR-079); see
+// MetricsHandler.
 func (g *Gateway) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/chat/completions", g.chat)
 	mux.HandleFunc("GET /v1/models", g.models)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.HandleFunc("GET /readyz", g.readyz)
+	return mux
+}
+
+// MetricsHandler returns the handler of the metrics-only listener.
+func (g *Gateway) MetricsHandler() http.Handler {
+	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(g.gatherer, promhttp.HandlerOpts{}))
 	return mux
+}
+
+// clientDeadlineHeader carries the client's own patience in milliseconds (ADR-081).
+const clientDeadlineHeader = "X-Request-Timeout-Ms"
+
+// effectiveTimeout is min(REQUEST_TIMEOUT, header). A missing, non-integer or
+// non-positive header is ignored. The metric counts only requests with a header.
+func (g *Gateway) effectiveTimeout(r *http.Request) time.Duration {
+	timeout := g.cfg.RequestTimeout
+	v := r.Header.Get(clientDeadlineHeader)
+	if v == "" {
+		return timeout
+	}
+	ms, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || ms <= 0 || ms > int64(timeout/time.Millisecond) {
+		g.deadline.WithLabelValues("ignored").Inc()
+		return timeout
+	}
+	if d := time.Duration(ms) * time.Millisecond; d < timeout {
+		g.deadline.WithLabelValues("yes").Inc()
+		return d
+	}
+	g.deadline.WithLabelValues("ignored").Inc()
+	return timeout
 }
 
 // BeginDrain makes /readyz answer 503. New requests are still served.
@@ -240,9 +278,10 @@ func (g *Gateway) serveChat(w *statusWriter, r *http.Request, start time.Time) {
 		}
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), g.cfg.RequestTimeout)
+	timeout := g.effectiveTimeout(r)
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-	deadline := start.Add(g.cfg.RequestTimeout)
+	deadline := start.Add(timeout)
 
 	lag, err := g.q.Lag(ctx)
 	if err != nil {
@@ -381,12 +420,15 @@ func (g *Gateway) rewriteModel(body []byte) []byte {
 	return out
 }
 
-// Serve runs the HTTP server on ln and the reply dispatcher until ctx is
-// cancelled, then shuts down in the order of architecture.md §10: readiness
-// down → keep serving for delay → http.Server.Shutdown (waits for in-flight
-// requests up to shutdownTimeout) → stop the dispatcher.
-func (g *Gateway) Serve(ctx context.Context, ln net.Listener, delay, shutdownTimeout time.Duration) error {
+// Serve runs the API server on ln, the metrics server on mln and the reply
+// dispatcher until ctx is cancelled, then shuts down in the order of
+// architecture.md §10: readiness down → keep serving for delay → API
+// http.Server.Shutdown (waits for in-flight requests up to shutdownTimeout) →
+// metrics server → stop the dispatcher. /metrics therefore stays scrapable
+// while the API drains.
+func (g *Gateway) Serve(ctx context.Context, ln, mln net.Listener, delay, shutdownTimeout time.Duration) error {
 	srv := &http.Server{Handler: g.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	msrv := &http.Server{Handler: g.MetricsHandler(), ReadHeaderTimeout: 5 * time.Second}
 
 	dctx, stopDisp := context.WithCancel(context.Background())
 	dispDone := make(chan struct{})
@@ -396,8 +438,12 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener, delay, shutdownTim
 	}()
 	defer func() { stopDisp(); <-dispDone }()
 
-	errc := make(chan error, 1)
+	errc := make(chan error, 2)
 	go func() { errc <- srv.Serve(ln) }()
+	go func() { errc <- msrv.Serve(mln) }()
+	// Whichever server is still up when we return must be closed.
+	defer msrv.Close() //nolint:errcheck // best effort on the error path; graceful path already shut it down
+	defer srv.Close()  //nolint:errcheck // same
 
 	select {
 	case err := <-errc:
@@ -415,6 +461,11 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener, delay, shutdownTim
 	defer cancel()
 	if err := srv.Shutdown(sctx); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
+	}
+	mctx, mcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer mcancel()
+	if err := msrv.Shutdown(mctx); err != nil {
+		return fmt.Errorf("shutdown metrics: %w", err)
 	}
 	return nil
 }

@@ -33,6 +33,7 @@ spec:
             - {name: SHUTDOWN_DELAY, value: "5s"}
           ports:
             - {name: http, containerPort: 8000}
+            - {name: metrics, containerPort: 8002}
           readinessProbe:
             httpGet: {path: /readyz, port: http}
             periodSeconds: 3

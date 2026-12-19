@@ -29,6 +29,7 @@ const (
 
 type settings struct {
 	listenAddr    string
+	metricsAddr   string
 	logLevel      string
 	redisAddr     string
 	shutdownDelay time.Duration
@@ -40,6 +41,7 @@ func load() (settings, error) {
 	host, _ := os.Hostname() // fallback only; empty is rejected below
 	s := settings{
 		listenAddr:    l.String("LISTEN_ADDR", ":8000"),
+		metricsAddr:   l.String("METRICS_ADDR", ":8002"),
 		logLevel:      l.String("LOG_LEVEL", "info"),
 		redisAddr:     l.Required("REDIS_ADDR"),
 		shutdownDelay: l.Duration("SHUTDOWN_DELAY", 5*time.Second),
@@ -71,6 +73,9 @@ func load() (settings, error) {
 	}
 	if s.gw.StreamMaxDuration <= s.gw.StreamIdleTimeout {
 		l.Errorf("STREAM_MAX_DURATION: must be > STREAM_IDLE_TIMEOUT")
+	}
+	if s.metricsAddr == s.listenAddr {
+		l.Errorf("METRICS_ADDR: must differ from LISTEN_ADDR (%s)", s.listenAddr)
 	}
 	if s.shutdownDelay < 0 {
 		l.Errorf("SHUTDOWN_DELAY: must be >= 0")
@@ -110,11 +115,16 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
+	mln, err := net.Listen("tcp", s.metricsAddr)
+	if err != nil {
+		_ = ln.Close() // best effort; the process is exiting
+		return fmt.Errorf("listen metrics: %w", err)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
-	log.Info("listening", "addr", s.listenAddr, "pod", s.gw.PodName)
+	log.Info("listening", "addr", s.listenAddr, "metrics_addr", s.metricsAddr, "pod", s.gw.PodName)
 	// An in-flight request may wait REQUEST_TIMEOUT for its first message and
 	// then stream for up to STREAM_MAX_DURATION (+5s the gateway allows over the
 	// worker); add slack for writing the last bytes.
-	return g.Serve(ctx, ln, s.shutdownDelay, s.gw.RequestTimeout+s.gw.StreamMaxDuration+5*time.Second)
+	return g.Serve(ctx, ln, mln, s.shutdownDelay, s.gw.RequestTimeout+s.gw.StreamMaxDuration+5*time.Second)
 }

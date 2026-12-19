@@ -38,6 +38,7 @@ type env struct {
 	disp   *reply.Dispatcher
 	reg    *prometheus.Registry
 	srv    *httptest.Server
+	msrv   *httptest.Server // metrics listener
 	cfg    Config
 }
 
@@ -73,6 +74,8 @@ func newEnv(t *testing.T, startDisp bool, opts ...envOpt) *env {
 	}
 	e.srv = httptest.NewServer(g.Handler())
 	t.Cleanup(e.srv.Close)
+	e.msrv = httptest.NewServer(g.MetricsHandler())
+	t.Cleanup(e.msrv.Close)
 	return e
 }
 
@@ -504,6 +507,17 @@ func TestModelsAndMetrics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("API listener /metrics: %d, want 404", resp.StatusCode)
+	}
+	resp, err = http.Get(e.msrv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != 200 {
+		t.Fatalf("metrics listener /metrics: %d, want 200", resp.StatusCode)
+	}
 	b, _ = io.ReadAll(resp.Body)
 	resp.Body.Close()
 	for _, n := range []string{"llmgw_gateway_requests_total{code=\"400\"} 1", "llmgw_gateway_inflight", "llmgw_gateway_orphan_replies_total", "llmgw_gateway_queue_rejected_total"} {
@@ -523,10 +537,15 @@ func TestServeShutdownOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	base := "http://" + ln.Addr().String()
+	mbase := "http://" + mln.Addr().String()
 	ctx, cancel := context.WithCancel(context.Background())
 	served := make(chan error, 1)
-	go func() { served <- e.g.Serve(ctx, ln, 500*time.Millisecond, 5*time.Second) }()
+	go func() { served <- e.g.Serve(ctx, ln, mln, 500*time.Millisecond, 5*time.Second) }()
 	redistest.Eventually(t, func() bool {
 		r, err := http.Get(base + "/readyz")
 		if err != nil {
@@ -578,12 +597,15 @@ func TestServeShutdownOrder(t *testing.T) {
 	if _, err := http.Get(base + "/healthz"); err == nil {
 		t.Fatal("server still accepting after Serve returned")
 	}
+	if _, err := http.Get(mbase + "/metrics"); err == nil {
+		t.Fatal("metrics server still accepting after Serve returned")
+	}
 }
 
 func scrape(t *testing.T, e *env) (string, time.Duration) {
 	t.Helper()
 	start := time.Now()
-	resp, err := http.Get(e.srv.URL + "/metrics")
+	resp, err := http.Get(e.msrv.URL + "/metrics")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -634,3 +656,62 @@ func TestQueueGaugesOmittedWhenRedisDown(t *testing.T) {
 		t.Errorf("scrape took %v", took)
 	}
 }
+
+func TestClientDeadlineHeader(t *testing.T) {
+	fixed := time.UnixMilli(1_700_000_000_000)
+	tests := []struct {
+		name   string
+		header *string
+		wantMS int64 // job DeadlineMS - start, in ms
+		yes    float64
+		ignore float64
+	}{
+		{"absent", nil, 60000, 0, 0},
+		{"3000", ptr("3000"), 3000, 1, 0},
+		{"zero", ptr("0"), 60000, 0, 1},
+		{"negative", ptr("-5"), 60000, 0, 1},
+		{"not a number", ptr("abc"), 60000, 0, 1},
+		{"above limit", ptr("999999"), 60000, 0, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, true, func(c *Config) { c.RequestTimeout = 60 * time.Second })
+			e.g.now = func() time.Time { return fixed }
+			seen := e.fakeWorker(1, okReply)
+			hdr := map[string]string{}
+			if tc.header != nil {
+				hdr["X-Request-Timeout-Ms"] = *tc.header
+			}
+			if resp, b := e.post(chatBody("hi"), hdr); resp.StatusCode != 200 {
+				t.Fatalf("got %d %s", resp.StatusCode, b)
+			}
+			if len(*seen) != 1 {
+				t.Fatalf("jobs seen: %d", len(*seen))
+			}
+			if got := (*seen)[0].DeadlineMS - fixed.UnixMilli(); got != tc.wantMS {
+				t.Fatalf("DeadlineMS offset %d, want %d", got, tc.wantMS)
+			}
+			if got := metric(t, e.reg, "llmgw_gateway_client_deadline_total", map[string]string{"applied": "yes"}); got != tc.yes {
+				t.Errorf("applied=yes %v, want %v", got, tc.yes)
+			}
+			if got := metric(t, e.reg, "llmgw_gateway_client_deadline_total", map[string]string{"applied": "ignored"}); got != tc.ignore {
+				t.Errorf("applied=ignored %v, want %v", got, tc.ignore)
+			}
+		})
+	}
+}
+
+// A short client deadline ends the request with 504 well before REQUEST_TIMEOUT.
+func TestClientDeadlineTimesOut(t *testing.T) {
+	e := newEnv(t, true, func(c *Config) { c.RequestTimeout = 60 * time.Second })
+	start := time.Now()
+	resp, b := e.post(chatBody("hi"), map[string]string{"X-Request-Timeout-Ms": "200"})
+	if resp.StatusCode != 504 || errType(t, b) != "timeout" {
+		t.Fatalf("got %d %s", resp.StatusCode, b)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("took %v, header ignored?", d)
+	}
+}
+
+func ptr(s string) *string { return &s }

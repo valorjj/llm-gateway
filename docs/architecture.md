@@ -281,10 +281,11 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | 공통 | `REDIS_ADDR` | (필수) | `host:port` |
 | 공통 | `POD_NAME` | 호스트 이름 | 소비자 이름 · 응답 List 이름. k8s 에선 downward API 로 넣는다. **Mac 에서 직접 실행할 땐 반드시 지정**한다(기본값이 기기 이름이라 로그에 남는다) |
 | 공통 | `LOG_LEVEL` | `info` | slog 수준 |
-| gateway | `LISTEN_ADDR` | `:8000` | |
+| gateway | `LISTEN_ADDR` | `:8000` | API 리스너(`/v1/*` · `/healthz` · `/readyz`). `/metrics` 는 여기서 404 (ADR-079) |
+| gateway | `METRICS_ADDR` | `:8002` | 지표 전용 리스너(`/metrics` 만). `LISTEN_ADDR` 과 같으면 시작할 때 설정 오류 |
 | gateway | `MODEL_NAME` | `llmgw-default` | 클라이언트가 보는 모델 이름 |
 | gateway | `MAX_QUEUE` | `200` | 대기 수(§3.3)가 이 값 이상이면 429 |
-| gateway | `REQUEST_TIMEOUT` | `60s` | 요청 마감 |
+| gateway | `REQUEST_TIMEOUT` | `60s` | 요청 마감. 헤더 `X-Request-Timeout-Ms`(정수 ms, ≥ 1)가 더 짧으면 실효 마감 = 헤더 값으로 요청 ctx 와 작업 `DeadlineMS` 를 잡는다. 없음 · 정수 아님 · ≤ 0 · 더 큼은 무시(ADR-081). 취소 키 TTL 은 그대로 |
 | gateway | `MAX_BODY_BYTES` | `1048576` | |
 | gateway | `SHUTDOWN_DELAY` | `5s` | SIGTERM 뒤 readiness 를 내리고 새 요청을 받으며 기다리는 시간 |
 | gateway · worker | `STREAM_IDLE_TIMEOUT` / `STREAM_MAX_DURATION` | `10s` / `35s` | 스트림 조각 사이 무소식 상한 / 스트림 전체 상한. 게이트웨이는 전체 상한에 5s 를 더해 쓴다. 검증: `IDLE` < `MAX`(gateway 는 `IDLE` > 0) |
@@ -365,6 +366,7 @@ Redis 는 영속성이 없어(ADR-010) 재시작하면 스트림·그룹·슬롯
 | `llmgw_worker_consumers_deleted_total` | counter (남은 소비자 정리, 2단계 · ADR-026) | worker |
 | `llmgw_gateway_redis_pool_{hits,misses,timeouts}_total` · `llmgw_gateway_redis_pool_{total,idle}_conns` | counter / gauge (go-redis `PoolStats`, 2단계 · ADR-025) | gateway |
 | `llmgw_queue_lag` · `llmgw_queue_pending` | gauge (대기 = `XLEN − pending`(§3.3) · 처리 중. 스크랩 때 `XLEN` · `XINFO GROUPS`, 1s 타임아웃. 실패하면 그 스크랩에선 값 없음, 2단계 · R2) | gateway |
+| `llmgw_gateway_client_deadline_total{applied}` | counter (`X-Request-Timeout-Ms` 가 있는 요청만. `yes` = 마감을 줄임, `ignored` = 무시됨, ADR-081) | gateway |
 | `llmgw_queue_stats_errors_total` | counter (위 읽기 실패 횟수. 실패한 스크랩 다음 스크랩에 보인다) | gateway |
 | `llmgw_worker_inflight` | gauge (처리 중인 작업, 2단계 · R2) | worker |
 | `llmgw_worker_breaker_open{backend}` | gauge (스크랩 때 회로 상태 0/1, 2단계 · R2) | worker |
@@ -386,13 +388,13 @@ deploy/
     namespace.yaml
     redis.yaml              # Deployment(1) + Service redis:6379
     gateway.yaml            # Deployment(2) + Service(LoadBalancer 18000→8000)
-    worker.yaml             # Deployment(2), BACKENDS 는 ConfigMap 에서
-    mock.yaml               # mock-a/b/c Deployment(각 1) + Service
+    worker.yaml             # Deployment(2), BACKENDS 는 ConfigMap 에서 (base 에는 모의 서버가 없다)
   overlays/
     local/                  # 1단계: mock-a(계층1) · mock-b · mock-c(계층2), 지연을 서로 다르게. 부하용 — 진짜 vLLM 이 없다
     vllm/                   # 1.5단계: local 위에 쌓음. BACKENDS 만 vllm(계층1) + mock-a/b/c(계층2)로 바꾸고, 워커에 Secret llm-gateway-vllm 의 VLLM_URL · VLLM_MODEL 을 secretKeyRef 로 주입
     load/ load-fixed12/ load-hpa/ load-keda/   # 2단계 부하 구성(§15.1)
   components/scale-keda/ · scale-cpu-hpa/      # 워커 확장 장치(§15.4)
+  components/mock-backends/                    # 모의 vLLM mock-a/b/c Deployment(각 1) + Service (ADR-083). local · load 가 붙이고, 운영(gitops, §17)은 붙이지 않는다
   addons/keda/ · metrics-server/               # 공식 릴리스 YAML(버전 고정)
 ```
 
@@ -402,7 +404,7 @@ deploy/
 - **Redis:** `redis:7-alpine`, 인자 `--save "" --appendonly no --maxmemory 128mb --maxmemory-policy noeviction`. 메모리가 차면 쓰기를 거부(→ 503)하는 편이 큐를 몰래 버리는 것보다 낫다.
 - **프로브:** gateway `/readyz`(분배기 동작 중이고 종료 중이 아님. **Redis 상태는 보지 않는다** — Redis 장애 때 모든 게이트웨이가 Endpoints 에서 빠져 연결 거부가 나가는 것보다, 받아서 503 JSON 을 주는 편이 낫다), `/healthz`(프로세스 살아 있음). worker `/healthz`. mock `/healthz`.
 - **종료 순서:**
-  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → HTTP 서버 `Shutdown`(진행 중 요청을 `REQUEST_TIMEOUT` + `STREAM_MAX_DURATION` + 5s 까지 기다림) → 분배기 중지. `terminationGracePeriodSeconds: 110`. Redis 연결 풀은 32 로 고정한다(요청 수와 무관, ADR-014. 부하에서 풀 대기가 생기는지는 2단계에서 본다).
+  - gateway: SIGTERM → readiness 내림 → `SHUTDOWN_DELAY`(5s) 동안 계속 받음(Endpoints 전파 지연 흡수, distroless 라 `preStop` 셸이 없어 앱이 직접 기다린다) → API 서버 `Shutdown`(진행 중 요청을 `REQUEST_TIMEOUT` + `STREAM_MAX_DURATION` + 5s 까지 기다림) → 지표 서버 `Shutdown`(API 가 다 닫힌 뒤, 그동안 `/metrics` 는 계속 스크랩된다) → 분배기 중지. `terminationGracePeriodSeconds: 110`. Redis 연결 풀은 32 로 고정한다(요청 수와 무관, ADR-014. 부하에서 풀 대기가 생기는지는 2단계에서 본다).
   - worker: SIGTERM → 새 여유 확인·읽기 중지 → 진행 중 작업(스트림은 `STREAM_MAX_DURATION` 35s 안에 끝남)을 `SHUTDOWN_TIMEOUT`(40s)까지 기다림 → 못 끝낸 것은 손을 뗀다(회수가 처리) → PEL 이 빈 소비자는 `XGROUP DELCONSUMER` 로 지운다(KEDA 로 파드가 늘고 줄 때 소비자 이름이 쌓이지 않게). `terminationGracePeriodSeconds: 45`.
 - **자원 (작게, 규칙 9):** requests / limits — gateway·worker 50m·64Mi / 500m·128Mi, mock 20m·32Mi / 200m·64Mi, redis 50m·64Mi / 500m·192Mi. 1단계에 떠 있는 파드는 8개.
 - **보안 기본:** 비루트, `readOnlyRootFilesystem: true`, distroless.
@@ -419,7 +421,7 @@ deploy/
 | Mac (port-forward 때만) | **19090** · **13000** | Prometheus · Grafana (2단계, §15). 파드 안은 9090 · 3000 이지만 Mac 쪽은 이 번호만 쓴다 |
 | Mac (`scripts/loadtest.sh` 판정 때만, 잠깐) | **19190** | Prometheus port-forward (손으로 연 19090 과 겹치지 않게) |
 | Mac (port-forward 때만) | **18443** | Argo CD 웹 UI (3단계, §16). 파드 안은 443 |
-| 파드 안 | 8000 · 8001 · 6379 | gateway·mockllm / worker·collector 지표(collector 는 자기 파드 안 8001, 워커와 같은 번호지만 다른 파드) / redis |
+| 파드 안 | 8000 · 8002 · 8001 · 6379 | gateway API·mockllm / gateway 지표(`metrics`, ADR-079) / worker·collector 지표(collector 는 자기 파드 안 8001, 워커와 같은 번호지만 다른 파드) / redis |
 
 쓰지 않는 포트: 8080 · 9108 · 9109 · 9090 · 3000 (첫 프로젝트).
 
@@ -510,7 +512,7 @@ deploy/
   loadtest/              # k6 Job · 스크립트 ConfigMap (ADR-023). 결과는 저장소 루트 loadtest/results/(git 제외)
 ```
 
-- `load*` 오버레이는 `local` 과 같은 base 를 쓰고, 백엔드는 mock-a(계층 1) · mock-b · mock-c(계층 2)뿐이다. 확장 장치가 `replicas` 를 맡는 구성(`load-hpa` · `load-keda`)에서는 워커 Deployment 의 `replicas` 를 지워 `kubectl apply` 가 되돌리지 않게 한다.
+- `load*` 오버레이는 `local` 과 같은 base 에 `mock-backends` 컴포넌트를 붙여 쓰고, 백엔드는 mock-a(계층 1) · mock-b · mock-c(계층 2)뿐이다. 확장 장치가 `replicas` 를 맡는 구성(`load-hpa` · `load-keda`)에서는 워커 Deployment 의 `replicas` 를 지워 `kubectl apply` 가 되돌리지 않게 한다.
 - 설치물: KEDA **v2.21.2**(`deploy/addons/keda/v2.21.2.yaml`, 호환 표: k8s v1.34 ~ v1.36, ADR-022), metrics-server **v0.9.1**(`deploy/addons/metrics-server/v0.9.1.yaml`, 호환 표: k8s 1.34+). 둘 다 공식 릴리스 YAML 을 그대로 저장했다. `scripts/addons.sh up|down` 이 KEDA 를 `--server-side` 로 적용(CRD 가 커서), CRD Established · Deployment · APIService(`metrics.k8s.io` · `external.metrics.k8s.io`) Available 까지 기다린다. metrics-server 는 OrbStack(k8s v1.36.5)에서 `--kubelet-insecure-tls` 없이 그대로 뜬다(T12 실측, `kubectl top nodes` 값 나옴) — 그래서 kustomize 패치는 없다.
 - **컴포넌트 네임스페이스:** `scale-*` 컴포넌트의 리소스는 `../load` 의 `namespace` 변환을 받지 못한다(T12 에서 ScaledObject 가 `default` 에 생겨 발견). `load-hpa` · `load-keda` 오버레이가 `namespace: llm-gateway` 를 직접 가진다.
 - **부하 구성 오버레이:** `load` = base + §15.3 의 모의 지연 · `MOCK_PER_TOKEN_MS=10` · gateway `MAX_QUEUE=50` · 워커 `replicas: 2` · `worker-backends` 는 모의 셋만(`backends.json` 은 `local` 과 같은 내용의 사본). `load-fixed12` 는 `replicas: 12`. `load-hpa` · `load-keda` 는 컴포넌트가 워커의 `replicas` 를 JSON patch 로 지운다. `local` · `vllm` 은 그대로다.
@@ -518,7 +520,7 @@ deploy/
 ### 15.2 관측 (ADR-021)
 
 - **네임스페이스:** 관측 스택은 `llm-gateway-mon` 에 따로 둔다. 런마다 `llm-gateway` 를 지우고 새로 올려도(15.5) 시계열이 이어진다.
-- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`, 메모리 한도 512Mi. 대상: 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c)` 의 `/metrics`, kubelet 리소스 지표 `/metrics/resource`(컨테이너 CPU · 메모리 `container_*`, 노드 전체 `node_cpu_usage_seconds_total` · `node_memory_working_set_bytes` — ClusterRole 로 노드 프록시 읽기. OrbStack 의 `/metrics/cadvisor` 는 `machine_*` 만 내고 `container_*` 가 없어서 리소스 엔드포인트를 쓴다, T10 실측), KEDA 오퍼레이터 지표. k6 결과용 remote write 수신을 켠다. Service 는 ClusterIP.
+- **Prometheus:** 스크랩 5s, 보존 2일, 저장은 `emptyDir`, 메모리 한도 512Mi. 대상: 파드 라벨 `app in (gateway, worker, mock-a, mock-b, mock-c, collector)` 의 `/metrics`(포트 이름: gateway · worker · collector 는 `metrics`, mock 은 `http` — gateway 의 API 포트 `http` 는 긁지 않는다), kubelet 리소스 지표 `/metrics/resource`(컨테이너 CPU · 메모리 `container_*`, 노드 전체 `node_cpu_usage_seconds_total` · `node_memory_working_set_bytes` — ClusterRole 로 노드 프록시 읽기. OrbStack 의 `/metrics/cadvisor` 는 `machine_*` 만 내고 `container_*` 가 없어서 리소스 엔드포인트를 쓴다, T10 실측), KEDA 오퍼레이터 지표. k6 결과용 remote write 수신을 켠다. Service 는 ClusterIP.
 - **Grafana:** 데이터소스 · 대시보드 JSON 은 프로비저닝. 익명 Viewer 만, 로그인 폼 끔. 관리자 비밀번호는 설치 스크립트가 무작위로 만들어 Secret 에 넣는다(저장소 · 출력에 없음). 메모리 한도 512Mi(256Mi 에서는 13.x 가 기동 중 OOMKilled, 기동 뒤 실측 약 440Mi 라 여유가 작다), Service 는 ClusterIP, port-forward 로만 연다(§11: 19090 · 13000). 화면을 캡처해 문서에 쓸 때는 노드 이름 · IP 가 안 보이는지 확인한다.
 - **파일과 설치:** `deploy/monitoring/`(`prometheus.yaml` · `grafana.yaml` · `config/*`(ConfigMap 으로 생성, 내용이 바뀌면 이름 해시가 바뀌어 파드가 다시 뜬다) · `dashboards/llm-gateway.json`, uid `llm-gateway`, 데이터소스 uid `prom`). `scripts/monitoring.sh up|down|forward`. 이미지는 태그 + 다이제스트 고정: Prometheus `v3.17.0`, Grafana `13.3.3`. kubelet 리소스 지표는 `llm-gateway` · `llm-gateway-mon` · `keda` 네임스페이스와 노드 전체(`node_*`)만 남긴다(시리즈 수 절약, 실측 약 600 시리즈). 지표는 kubelet 이 10~15s 마다 갱신하므로 CPU 패널은 30s 창으로 rate 를 낸다. 모든 대상에서 `instance` 는 파드 이름 또는 `node` 로 바꿔 IP · 노드 이름을 남기지 않는다.
 - **k6 지표 이름(공식 문서):** remote write 출력은 Counter → `k6_*_total`(`k6_http_reqs_total` · `k6_dropped_iterations_total`), Trend → `K6_PROMETHEUS_RW_TREND_STATS` 의 통계마다 `k6_http_req_duration_p95` 꼴. 대시보드는 `testid` 라벨로 런을 고르므로 T13 이 k6 에 `K6_PROMETHEUS_RW_LABELS=testid=<run_id>` 를 준다.

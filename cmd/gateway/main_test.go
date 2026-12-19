@@ -30,3 +30,18 @@ func TestLoadStreamSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadMetricsAddr(t *testing.T) {
+	t.Setenv("REDIS_ADDR", "redis:6379")
+	s, err := load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.metricsAddr != ":8002" {
+		t.Fatalf("default metrics addr %q", s.metricsAddr)
+	}
+	t.Setenv("METRICS_ADDR", ":8000") // same as the default LISTEN_ADDR
+	if _, err := load(); err == nil {
+		t.Fatal("same address for API and metrics: expected a config error")
+	}
+}
