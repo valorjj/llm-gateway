@@ -5,7 +5,7 @@
 
 | 머리글자 | 목적 | 다음 번호 |
 | --- | --- | --- |
-| T | 구현 | T26 |
+| T | 구현 | T28 |
 | R | 독립 리뷰 | R6 |
 | S | 조사 | S2 |
 | V | 검증 | V6 |
@@ -16,4 +16,5 @@
 
 | 세션 | 태스크 | 경로 | 시작 |
 | --- | --- | --- | --- |
-| (없음) | | | |
+| T26 | 게이트웨이 지표 포트 · 마감 헤더 | internal/gateway · cmd/gateway · deploy/base/gateway.yaml · deploy/monitoring/config/prometheus.yml · docs/architecture.md | 2026-12-19 |
+| T27 | 모의 서버 컴포넌트화 | deploy/base/kustomization.yaml · deploy/base/mock.yaml · deploy/components/mock-backends · deploy/overlays/(local 등, gitops 제외) | 2026-12-19 |
